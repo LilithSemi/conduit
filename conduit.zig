@@ -89,9 +89,6 @@ pub const driver = struct {
     pub const gicv2 = @import("conduit/driver/gicv2.zig");
     pub const gicv3 = @import("conduit/driver/gicv3.zig");
     pub const harbor_sdio = @import("conduit/driver/harbor_sdio.zig");
-    /// Deprecated spelling of [harbor_sdio]. The controller is Harbor's own
-    /// register map, not the SD Host Controller Standard one.
-    pub const sdhci = harbor_sdio;
     pub const sd_spi = @import("conduit/driver/sd_spi.zig");
     pub const virtio_blk = @import("conduit/driver/virtio_blk.zig");
     pub const virtio_gpu = @import("conduit/driver/virtio_gpu.zig");

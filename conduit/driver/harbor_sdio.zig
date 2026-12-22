@@ -27,17 +27,7 @@ const match = @import("../match.zig");
 
 pub const matcher = match.Matcher{
     .class = .block,
-    // `harbor,sdio` is the name for this controller. `harbor,sdhci` and
-    // `harbor,sdhci-emmc` are what the hardware description emits today, and
-    // the `midstall,` forms are the older vendor-prefixed spellings. All four
-    // name the same register map.
-    .dt_compatible = &.{
-        "harbor,sdio",
-        "harbor,sdhci",
-        "harbor,sdhci-emmc",
-        "midstall,harbor-sdio",
-        "midstall,harbor-sdhci",
-    },
+    .dt_compatible = &.{ "harbor,sd-host", "harbor,sd-host-emmc" },
     .driver = "harbor_sdio",
 };
 
