@@ -59,6 +59,9 @@ pub const Options = struct {
     high_speed: bool = false,
     /// The highest SD clock that the board wiring supports. 0 sets no limit.
     max_hz: u32 = 0,
+    /// `harbor,busy-timeout-clocks` of the controller node. The controller
+    /// ends an R1b busy phase after this number of SD clocks.
+    busy_timeout_clocks: u32 = 50_000_000,
 };
 
 /// What the host and the card reported when a write failed.
@@ -111,6 +114,9 @@ pub const HarborSdio = struct {
     /// The number of status reads a written block has to become ready. A
     /// card that needs more fails the write.
     ready_polls: u32 = 100_000,
+    busy_timeout_clocks: u32 = 50_000_000,
+    // The controller stayed busy, so reset it before the next command.
+    stuck: bool = false,
     /// The cause of the last failed write. Zero when no write failed.
     fault: Fault = .{},
     /// The cause of the last failed read. Null when the last read did not fail.
@@ -163,6 +169,7 @@ pub const HarborSdio = struct {
     const CTRL_ENABLE: u32 = 1 << 0;
     const CTRL_WIDTH_SHIFT: u5 = 4;
     const CTRL_SAMPLE_FALL: u32 = 1 << 8;
+    const CTRL_RESET: u32 = 1 << 9; // stops the command and data engines
 
     // INT_STATUS bits (write-1-to-clear).
     const I_CMD_DONE: u32 = 0x01;
@@ -255,6 +262,9 @@ pub const HarborSdio = struct {
     // controller that never clears BUSY (unclocked or wedged) hits the cap and
     // the command fails, rather than hanging the machine on the poll.
     const BUSY_POLL_MAX: usize = 4_000_000;
+    // An R1b can last up to the busy timeout of the controller, which is 125 s
+    // at 400 kHz. This count applies when the driver has no clock.
+    const R1B_POLL_MAX: usize = 1 << 30;
 
     fn waitCmd(self: *HarborSdio) bool {
         var t: usize = BUSY_POLL_MAX;
@@ -278,11 +288,14 @@ pub const HarborSdio = struct {
         // The controller ignores a CMD write while it is busy and does not
         // report the drop, so a command sent too early would read back the
         // previous one's response as its own. Wait for idle first.
-        if (!self.waitCmd()) return null;
+        // The reset waits until here, so a fault report can still read STATUS.
+        if (self.stuck) self.reset();
+        if (!self.waitCmd()) return self.giveUp();
         self.mmio.write(u32, INT_STATUS, I_ALL);
         self.mmio.write(u32, CMD_ARG, arg);
         self.mmio.write(u32, CMD, (opcode & 0x3f) | (resp << 6) | flags);
-        if (!self.waitCmd()) return null;
+        const idle = if (resp == R_BUSY) self.waitR1b() else self.waitCmd();
+        if (!idle) return self.giveUp();
         if (self.mmio.read(u32, INT_STATUS) & I_CMD_ERRORS != 0) return null;
         return .{
             self.mmio.read(u32, RESP0),
@@ -290,6 +303,28 @@ pub const HarborSdio = struct {
             self.mmio.read(u32, RESP0 + 16),
             self.mmio.read(u32, RESP0 + 24),
         };
+    }
+
+    // Waits a little longer than the controller, so the controller ends the
+    // busy phase first and reports it in INT_STATUS.
+    fn waitR1b(self: *HarborSdio) bool {
+        const us: u64 = if (self.clock_hz == 0) 0 else @as(u64, self.busy_timeout_clocks) * 1_000_000 / self.clock_hz;
+        var wait = self.deadline(us + us / 8, R1B_POLL_MAX);
+        if (self.clock_hz == 0) wait.now = null;
+        while (self.mmio.read(u32, STATUS) & ST_BUSY != 0) {
+            if (wait.over()) return false;
+        }
+        return true;
+    }
+
+    fn giveUp(self: *HarborSdio) ?[4]u32 {
+        self.stuck = true;
+        return null;
+    }
+
+    fn reset(self: *HarborSdio) void {
+        self.mmio.write(u32, CTRL, self.mmio.read(u32, CTRL) | CTRL_RESET);
+        self.stuck = false;
     }
 
     /// Program the SD clock. The controller halves the input clock once more
@@ -831,6 +866,7 @@ pub fn bind(mmio: Mmio, opts: Options) HarborSdio {
         .now_us = opts.now_us,
         .high_speed = opts.high_speed,
         .max_hz = opts.max_hz,
+        .busy_timeout_clocks = opts.busy_timeout_clocks,
     };
     _ = dev.init();
     return dev;
@@ -906,6 +942,11 @@ const FakeHost = struct {
     /// controller does, and counted in `dropped_cmds`.
     busy_reads: usize = 0,
     dropped_cmds: usize = 0,
+    /// Each R1b command keeps the host busy for this many STATUS reads.
+    r1b_busy_reads: usize = 0,
+    /// An R1b command keeps the host busy until CTRL[9] resets it.
+    hang_r1b: bool = false,
+    hung: bool = false,
     /// After each write, the card reports the programming state for this many
     /// status reads.
     program_polls: u32 = 0,
@@ -959,6 +1000,11 @@ const FakeHost = struct {
         const has_data = value & S.F_DATA != 0;
         const is_read = value & S.F_READ != 0;
         self.resp = .{ 0, 0, 0, 0 };
+
+        if ((value >> 6) & 3 == S.R_BUSY) {
+            self.busy_reads = self.r1b_busy_reads;
+            self.hung = self.hang_r1b;
+        }
 
         if (self.bad_crc_cmd) |c| if (c == index and !self.acmd) {
             self.int_status |= S.I_RESP_CRC;
@@ -1052,6 +1098,7 @@ const FakeHost = struct {
         return switch (off) {
             S.CTRL => self.ctrl,
             S.STATUS => blk: {
+                if (self.hung) break :blk S.ST_CARD_DETECT | S.ST_BUSY;
                 if (self.busy_reads > 0) {
                     self.busy_reads -= 1;
                     break :blk S.ST_CARD_DETECT | S.ST_BUSY;
@@ -1086,16 +1133,24 @@ const FakeHost = struct {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const v: u32 = @truncate(val);
         switch (off) {
-            S.CTRL => self.ctrl = if (self.edge_fixed) |fall|
-                v & ~S.CTRL_SAMPLE_FALL | (if (fall) S.CTRL_SAMPLE_FALL else 0)
-            else
-                v,
+            S.CTRL => {
+                // CTRL[9] is a strobe that reads back as 0.
+                if (v & (1 << 9) != 0) {
+                    self.hung = false;
+                    self.busy_reads = 0;
+                }
+                const kept = v & ~@as(u32, 1 << 9);
+                self.ctrl = if (self.edge_fixed) |fall|
+                    kept & ~S.CTRL_SAMPLE_FALL | (if (fall) S.CTRL_SAMPLE_FALL else 0)
+                else
+                    kept;
+            },
             S.CLK_DIV => self.clk_div = v,
             S.CMD_ARG => self.cmd_arg = v,
             S.CMD => {
                 // The controller ignores a CMD write while busy, with nothing
                 // to say it happened.
-                if (self.busy_reads > 0) self.dropped_cmds += 1 else self.onCmd(v);
+                if (self.hung or self.busy_reads > 0) self.dropped_cmds += 1 else self.onCmd(v);
             },
             S.BLK_SIZE => self.blk_size = v,
             S.BLK_COUNT => self.blk_count = v,
@@ -1629,4 +1684,56 @@ test "harbor_sdio waits 500 ms for a card that programs when it has a clock" {
     try std.testing.expect(!dev.block().writeBlocks(3, 1, &out));
     // Each clock read moves 1 ms, so 500 ms is 500 status reads after the start.
     try std.testing.expectEqual(@as(usize, 500), host.status_polls);
+}
+
+// Longer than the poll count of a command with no busy phase.
+const LONG_BUSY_READS = HarborSdio.BUSY_POLL_MAX + 1;
+
+var fake_us: u64 = 0;
+var fake_us_step: u64 = 0;
+
+fn stepNow() u64 {
+    fake_us += fake_us_step;
+    return fake_us;
+}
+
+test "harbor_sdio waits out a long R1b" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    fake_us_step = 0;
+    for ([_]?*const fn () u64{ null, stepNow }) |now| {
+        var host = FakeHost{};
+        dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = now });
+        host.r1b_busy_reads = LONG_BUSY_READS;
+        try std.testing.expect(dev.cmd(HarborSdio.STOP_TRANSMISSION, 0, HarborSdio.R_BUSY) != null);
+    }
+}
+
+test "harbor_sdio gives up on an R1b after the busy timeout of the controller" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    var host = FakeHost{};
+    fake_us_step = 0;
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = stepNow, .busy_timeout_clocks = 25_000_000 });
+    host.hang_r1b = true;
+    fake_us_step = 1000;
+    const start = fake_us;
+    try std.testing.expect(dev.cmd(HarborSdio.STOP_TRANSMISSION, 0, HarborSdio.R_BUSY) == null);
+    // 25,000,000 clocks at 25 MHz is 1 s.
+    try std.testing.expect(fake_us - start >= 1_000_000);
+    try std.testing.expect(fake_us - start <= 1_200_000);
+}
+
+test "harbor_sdio resets a controller that stayed busy before the next command" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    var host = FakeHost{};
+    fake_us_step = 0;
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
+    const ctrl = host.ctrl;
+    host.hang_r1b = true;
+    fake_us_step = 1000;
+    try std.testing.expect(dev.cmd(HarborSdio.STOP_TRANSMISSION, 0, HarborSdio.R_BUSY) == null);
+    try std.testing.expect(host.hung);
+
+    try std.testing.expect(dev.cmd(HarborSdio.SEND_STATUS, 0, HarborSdio.R_SHORT) != null);
+    try std.testing.expectEqual(@as(usize, 0), host.dropped_cmds);
+    try std.testing.expectEqual(ctrl, host.ctrl);
 }
