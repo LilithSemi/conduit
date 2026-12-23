@@ -265,6 +265,9 @@ pub const HarborSdio = struct {
     // An R1b can last up to the busy timeout of the controller, which is 125 s
     // at 400 kHz. This count applies when the driver has no clock.
     const R1B_POLL_MAX: usize = 1 << 30;
+    const STATE_POLLS = 5;
+    const STATE_GAP_US: u64 = 1000;
+    const STATE_GAP_POLLS: usize = 1000;
 
     fn waitCmd(self: *HarborSdio) bool {
         var t: usize = BUSY_POLL_MAX;
@@ -290,13 +293,22 @@ pub const HarborSdio = struct {
         // previous one's response as its own. Wait for idle first.
         // The reset waits until here, so a fault report can still read STATUS.
         if (self.stuck) self.reset();
-        if (!self.waitCmd()) return self.giveUp();
+        if (!self.waitCmd()) {
+            self.stuck = true;
+            return null;
+        }
         self.mmio.write(u32, INT_STATUS, I_ALL);
         self.mmio.write(u32, CMD_ARG, arg);
         self.mmio.write(u32, CMD, (opcode & 0x3f) | (resp << 6) | flags);
         const idle = if (resp == R_BUSY) self.waitR1b() else self.waitCmd();
-        if (!idle) return self.giveUp();
-        if (self.mmio.read(u32, INT_STATUS) & I_CMD_ERRORS != 0) return null;
+        if (!idle) {
+            self.stuck = true;
+            return if (resp == R_BUSY) self.afterBusyTimeout() else null;
+        }
+        const errors = self.mmio.read(u32, INT_STATUS) & I_CMD_ERRORS;
+        // The controller ends a busy phase that is too long with a timeout.
+        if (resp == R_BUSY and errors == I_CMD_TIMEOUT) return self.afterBusyTimeout();
+        if (errors != 0) return null;
         return .{
             self.mmio.read(u32, RESP0),
             self.mmio.read(u32, RESP0 + 8),
@@ -317,8 +329,18 @@ pub const HarborSdio = struct {
         return true;
     }
 
-    fn giveUp(self: *HarborSdio) ?[4]u32 {
-        self.stuck = true;
+    // Some cards hold DAT0 low after an R1b command that they completed. The
+    // command is done when CMD13 shows the card ready in the transfer state,
+    // and then the result is the CMD13 response.
+    fn afterBusyTimeout(self: *HarborSdio) ?[4]u32 {
+        var polls: u32 = STATE_POLLS;
+        while (polls > 0) : (polls -= 1) {
+            const resp = self.cmd(SEND_STATUS, self.rca << 16, R_SHORT) orelse return null;
+            const state = (resp[0] >> CS_STATE_SHIFT) & CS_STATE_MASK;
+            if (state == CS_STATE_TRANSFER and resp[0] & CS_READY_FOR_DATA != 0) return resp;
+            var gap = self.deadline(STATE_GAP_US, STATE_GAP_POLLS);
+            while (!gap.over()) _ = self.mmio.read(u32, STATUS);
+        }
         return null;
     }
 
@@ -1714,9 +1736,10 @@ test "harbor_sdio gives up on an R1b after the busy timeout of the controller" {
     fake_us_step = 0;
     dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = stepNow, .busy_timeout_clocks = 25_000_000 });
     host.hang_r1b = true;
+    host.stuck_state = 3; // stand-by
     fake_us_step = 1000;
     const start = fake_us;
-    try std.testing.expect(dev.cmd(HarborSdio.STOP_TRANSMISSION, 0, HarborSdio.R_BUSY) == null);
+    try std.testing.expect(dev.cmd(HarborSdio.SELECT_CARD, 0, HarborSdio.R_BUSY) == null);
     // 25,000,000 clocks at 25 MHz is 1 s.
     try std.testing.expect(fake_us - start >= 1_000_000);
     try std.testing.expect(fake_us - start <= 1_200_000);
@@ -1729,11 +1752,40 @@ test "harbor_sdio resets a controller that stayed busy before the next command" 
     dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
     const ctrl = host.ctrl;
     host.hang_r1b = true;
+    host.stuck_state = 3; // stand-by
     fake_us_step = 1000;
-    try std.testing.expect(dev.cmd(HarborSdio.STOP_TRANSMISSION, 0, HarborSdio.R_BUSY) == null);
-    try std.testing.expect(host.hung);
+    try std.testing.expect(dev.cmd(HarborSdio.SELECT_CARD, 0, HarborSdio.R_BUSY) == null);
 
     try std.testing.expect(dev.cmd(HarborSdio.SEND_STATUS, 0, HarborSdio.R_SHORT) != null);
     try std.testing.expectEqual(@as(usize, 0), host.dropped_cmds);
     try std.testing.expectEqual(ctrl, host.ctrl);
+}
+
+test "harbor_sdio goes on after an R1b timeout when the card is in the transfer state" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    fake_us_step = 1000;
+    // The driver ends the wait.
+    var hung = FakeHost{ .hang_r1b = true };
+    dev.* = bind(hung.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
+    try std.testing.expect(dev.cardPresent());
+    try std.testing.expectEqual(@as(usize, 0), hung.dropped_cmds);
+    // The controller ends the wait and sets the command timeout bit.
+    var timed_out = FakeHost{ .timeout_cmd = HarborSdio.SELECT_CARD };
+    dev.* = bind(timed_out.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
+    try std.testing.expect(dev.cardPresent());
+    // The card needs more than one status poll.
+    var slow = FakeHost{ .hang_r1b = true, .program_left = 2 };
+    dev.* = bind(slow.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
+    try std.testing.expect(dev.cardPresent());
+}
+
+test "harbor_sdio fails an R1b timeout when the card is not ready in the transfer state" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    fake_us_step = 1000;
+    // Stand-by, then transfer with no READY_FOR_DATA.
+    for ([_]u32{ 3, HarborSdio.CS_STATE_TRANSFER }) |state| {
+        var host = FakeHost{ .hang_r1b = true, .stuck_state = state };
+        dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
+        try std.testing.expect(!dev.cardPresent());
+    }
 }
