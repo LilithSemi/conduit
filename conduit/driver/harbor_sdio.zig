@@ -70,6 +70,25 @@ pub const Fault = struct {
     card_status: ?u32 = null,
 };
 
+/// What the host reported when a read failed.
+pub const ReadFault = struct {
+    /// INT_STATUS of the host after the read command.
+    int_status: u32,
+    /// STATUS of the host after the read command. A set busy bit means the
+    /// controller did not go idle.
+    status: u32,
+    /// The index of the read command.
+    cmd: u8,
+    /// The address that the command sent: a block for high capacity, a byte
+    /// for standard capacity.
+    card_addr: u32,
+    blocks: u16,
+    /// The command got a good response.
+    responded: bool,
+    /// CMD12 after the read got a good response.
+    stopped: bool,
+};
+
 pub const HarborSdio = struct {
     mmio: Mmio,
     clk_freq: u32 = 0,
@@ -94,6 +113,8 @@ pub const HarborSdio = struct {
     ready_polls: u32 = 100_000,
     /// The cause of the last failed write. Zero when no write failed.
     fault: Fault = .{},
+    /// The cause of the last failed read. Null when the last read did not fail.
+    read_fault: ?ReadFault = null,
     // The last card status that the wait for the transfer state read.
     last_status: ?u32 = null,
     // Card identity, captured from the ALL_SEND_CID R2 response at bring-up.
@@ -601,23 +622,39 @@ pub const HarborSdio = struct {
         // cmdFlags blocks on STATUS busy, which the controller holds through the
         // whole multi-block data phase, so it returns only once ADMA has
         // streamed all n blocks out.
+        var fault: ReadFault = .{
+            .int_status = 0,
+            .status = 0,
+            .cmd = READ_MULTIPLE,
+            .card_addr = card_addr,
+            .blocks = n,
+            .responded = true,
+            .stopped = false,
+        };
         _ = self.cmdFlags(READ_MULTIPLE, card_addr, R_SHORT, F_DATA_READ | F_DMA) orelse {
+            fault.int_status = self.mmio.read(u32, INT_STATUS);
+            fault.status = self.mmio.read(u32, STATUS);
+            fault.responded = false;
             // The host saw no response, but the card can have started the
             // read. Stop it, so that it does not stream into the next command.
-            _ = self.cmd(STOP_TRANSMISSION, 0, R_BUSY);
+            fault.stopped = self.cmd(STOP_TRANSMISSION, 0, R_BUSY) != null;
+            self.read_fault = fault;
             return false;
         };
         const status = self.mmio.read(u32, INT_STATUS);
+        fault.int_status = status;
+        fault.status = self.mmio.read(u32, STATUS);
         self.mmio.write(u32, INT_STATUS, I_ALL);
         // End the open-ended read so the card stops streaming. R1b: the card
         // holds BUSY through the stop, which waitCmd rides out.
-        _ = self.cmd(STOP_TRANSMISSION, 0, R_BUSY);
-        if (status & I_DATA_DONE == 0) return false; // never finished
-        if (status & I_DATA_CRC != 0) return false; // a block failed CRC16
-        if (status & I_RX_OVERRUN != 0) return false; // a dropped word, so a hole
-        if (status & I_DATA_TIMEOUT != 0) return false;
-        if (status & I_ADMA_ERR != 0) return false; // the engine never reached memory
-        return true;
+        fault.stopped = self.cmd(STOP_TRANSMISSION, 0, R_BUSY) != null;
+        const failed = status & I_DATA_DONE == 0 or // never finished
+            status & I_DATA_CRC != 0 or // a block failed CRC16
+            status & I_RX_OVERRUN != 0 or // a dropped word, so a hole
+            status & I_DATA_TIMEOUT != 0 or
+            status & I_ADMA_ERR != 0; // the engine never reached memory
+        if (failed) self.read_fault = fault;
+        return !failed;
     }
 
     // Write the bounce buffer out as one 512-byte block over ADMA. The engine
@@ -695,6 +732,7 @@ pub const HarborSdio = struct {
 
     fn readBlocksImpl(ctx: ?*anyopaque, lba: u64, count: u32, buf: [*]u8) bool {
         const self: *HarborSdio = @ptrCast(@alignCast(ctx));
+        self.read_fault = null;
         if (!self.present) return false;
 
         // DMA STRAIGHT INTO the caller's buffer when it is 32-bit-addressable
@@ -1263,6 +1301,10 @@ test "harbor_sdio clears the overrun bit so it cannot fail a later read" {
 
     var buf: [512]u8 = undefined;
     try std.testing.expect(!dev.block().readBlocks(7, 1, &buf));
+    const fault = dev.read_fault orelse return error.TestExpectedFault;
+    try std.testing.expect(fault.int_status & HarborSdio.I_RX_OVERRUN != 0);
+    try std.testing.expect(fault.responded);
+    try std.testing.expect(fault.stopped);
 
     // The controller stops dropping words. The next read can only succeed if
     // the driver's status clear covered the overrun bit, because the bit is
@@ -1396,6 +1438,12 @@ test "harbor_sdio stops the card after a read command with no response" {
     try std.testing.expect(!dev.block().readBlocks(7, 1, &buf));
     try std.testing.expectEqual(@as(usize, 0), host.reads);
     try std.testing.expectEqual(@as(usize, 1), host.stops);
+    const fault = dev.read_fault orelse return error.TestExpectedFault;
+    try std.testing.expect(!fault.responded);
+    try std.testing.expect(fault.stopped);
+    try std.testing.expectEqual(@as(u8, HarborSdio.READ_MULTIPLE), fault.cmd);
+    try std.testing.expectEqual(dev.cardAddr(7), fault.card_addr);
+    try std.testing.expectEqual(@as(u16, 1), fault.blocks);
 }
 
 test "harbor_sdio fails a command when the response has a bad CRC7" {
