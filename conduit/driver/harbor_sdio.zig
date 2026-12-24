@@ -218,6 +218,7 @@ pub const HarborSdio = struct {
     const READ_SINGLE = 17;
     const READ_MULTIPLE = 18; // CMD18, streams BLK_COUNT blocks in one transfer
     const WRITE_SINGLE = 24;
+    const WRITE_MULTIPLE = 25;
     const SET_BUS_WIDTH = 6; // ACMD6, arg 2 = 4-bit
     const SWITCH_FUNC = 6; // CMD6, with a 64 byte status on DAT
     const HIGH_SPEED_HZ = 50_000_000;
@@ -255,6 +256,9 @@ pub const HarborSdio = struct {
     // read is split into 16-block chunks by readBlocksImpl. n=16 runs at
     // ~545 us/blk, ~24x the old bounce-copy driver.
     const CHUNK_BLOCKS = 16;
+    // The most blocks in one write. The byte count of the transfer stays below
+    // 64 KiB, which every build of the controller can hold.
+    const WRITE_MAX_BLOCKS = 127;
 
     // A command clears BUSY within a bounded number of SD clocks (the response
     // window, or the data phase plus the card's programming time). This cap sits
@@ -262,9 +266,9 @@ pub const HarborSdio = struct {
     // controller that never clears BUSY (unclocked or wedged) hits the cap and
     // the command fails, rather than hanging the machine on the poll.
     const BUSY_POLL_MAX: usize = 4_000_000;
-    // An R1b can last up to the busy timeout of the controller, which is 125 s
-    // at 400 kHz. This count applies when the driver has no clock.
-    const R1B_POLL_MAX: usize = 1 << 30;
+    // A card can stay busy up to the busy timeout of the controller, which is
+    // 125 s at 400 kHz. This count applies when the driver has no clock.
+    const LONG_POLL_MAX: usize = 1 << 30;
     const STATE_POLLS = 5;
     const STATE_GAP_US: u64 = 1000;
     const STATE_GAP_POLLS: usize = 1000;
@@ -300,7 +304,8 @@ pub const HarborSdio = struct {
         self.mmio.write(u32, INT_STATUS, I_ALL);
         self.mmio.write(u32, CMD_ARG, arg);
         self.mmio.write(u32, CMD, (opcode & 0x3f) | (resp << 6) | flags);
-        const idle = if (resp == R_BUSY) self.waitR1b() else self.waitCmd();
+        const writes = flags & (F_DATA | F_READ) == F_DATA;
+        const idle = if (resp == R_BUSY or writes) self.waitBusy() else self.waitCmd();
         if (!idle) {
             self.stuck = true;
             return if (resp == R_BUSY) self.afterBusyTimeout() else null;
@@ -318,10 +323,10 @@ pub const HarborSdio = struct {
     }
 
     // Waits a little longer than the controller, so the controller ends the
-    // busy phase first and reports it in INT_STATUS.
-    fn waitR1b(self: *HarborSdio) bool {
+    // busy phase of an R1b or a write first and reports it in INT_STATUS.
+    fn waitBusy(self: *HarborSdio) bool {
         const us: u64 = if (self.clock_hz == 0) 0 else @as(u64, self.busy_timeout_clocks) * 1_000_000 / self.clock_hz;
-        var wait = self.deadline(us + us / 8, R1B_POLL_MAX);
+        var wait = self.deadline(us + us / 8, LONG_POLL_MAX);
         if (self.clock_hz == 0) wait.now = null;
         while (self.mmio.read(u32, STATUS) & ST_BUSY != 0) {
             if (wait.over()) return false;
@@ -714,27 +719,28 @@ pub const HarborSdio = struct {
         return !failed;
     }
 
-    // Write the bounce buffer out as one 512-byte block over ADMA. The engine
-    // fetches each word from memory and the DAT serializer stalls the SD clock
-    // until the word arrives, so the block goes out gapless.
-    fn writeBlockDma(self: *HarborSdio, addr: u32) bool {
-        // The payload is already in `bounce`, at offset 0 (see writeBlocksImpl).
-        // Publish it before the engine fetches it, pointing the descriptor at the
-        // bounce buffer's physical address.
+    // Write `blocks` blocks from physical `src` in one transfer over ADMA. The
+    // engine fetches each word from memory and the DAT serializer stalls the SD
+    // clock until the word arrives, so the blocks go out gapless.
+    fn writeDma(self: *HarborSdio, src: u32, addr: u32, blocks: u16) bool {
+        // Publish the payload before the engine fetches it.
         memFence();
-        const bounce_addr = phys32(&self.bounce) orelse return false;
-        if (!self.armDescriptor(bounce_addr, 1)) return false;
+        if (!self.armDescriptor(src, blocks)) return false;
+        const multiple = blocks > 1;
+        const opcode: u32 = if (multiple) WRITE_MULTIPLE else WRITE_SINGLE;
 
-        if (self.cmdFlags(WRITE_SINGLE, addr, R_SHORT, F_DATA_WRITE | F_DMA) == null) return self.writeFailed();
+        if (self.cmdFlags(opcode, addr, R_SHORT, F_DATA_WRITE | F_DMA) == null) return self.writeFailed();
 
         const status = self.mmio.read(u32, INT_STATUS);
         if (status & I_DATA_DONE == 0) return self.writeFailed(); // never finished
-        if (status & I_WRITE_ERR != 0) return self.writeFailed(); // card rejected the block
+        if (status & I_WRITE_ERR != 0) return self.writeFailed(); // card rejected a block
         // A memory fault while the engine fed the card makes the controller
         // send a bad CRC for every block left, so the card rejects them instead
         // of programming zeros. The whole transfer is lost.
         if (status & I_ADMA_ERR != 0) return self.writeFailed();
         self.mmio.write(u32, INT_STATUS, I_ALL);
+        // CMD25 is open-ended, so the card receives until CMD12.
+        if (multiple and self.cmd(STOP_TRANSMISSION, 0, R_BUSY) == null) return self.writeFailed();
         if (!self.waitTransfer()) {
             self.fault = .{ .int_status = status, .card_status = self.last_status };
             return false;
@@ -845,11 +851,20 @@ pub const HarborSdio = struct {
         const self: *HarborSdio = @ptrCast(@alignCast(ctx));
         self.fault = .{};
         if (!self.present) return false;
-        var i: u32 = 0;
-        while (i < count) : (i += 1) {
-            const src: [*]align(1) const u8 = buf + @as(usize, i) * BLOCK_LEN;
-            @memcpy(self.bounce[0..BLOCK_LEN], src[0..BLOCK_LEN]);
-            if (!self.writeBlockDma(self.cardAddr(lba + i))) return false;
+        var done: u32 = 0;
+        while (done < count) {
+            const src: [*]align(1) const u8 = buf + @as(usize, done) * BLOCK_LEN;
+            var n: u32 = @min(count - done, WRITE_MAX_BLOCKS);
+            // The copy to the bounce buffer is slow, so the engine reads the
+            // buffer of the caller when it can reach all of it.
+            const direct = if (@intFromPtr(src) & 3 == 0 and phys32(src + n * BLOCK_LEN - 1) != null) phys32(src) else null;
+            const dma_addr = direct orelse bounce: {
+                n = @min(n, CHUNK_BLOCKS);
+                @memcpy(self.bounce[0 .. n * BLOCK_LEN], src[0 .. n * BLOCK_LEN]);
+                break :bounce phys32(&self.bounce) orelse return false;
+            };
+            if (!self.writeDma(dma_addr, self.cardAddr(lba + done), @intCast(n))) return false;
+            done += n;
         }
         return true;
     }
@@ -966,6 +981,8 @@ const FakeHost = struct {
     dropped_cmds: usize = 0,
     /// Each R1b command keeps the host busy for this many STATUS reads.
     r1b_busy_reads: usize = 0,
+    /// Each data write keeps the host busy for this many STATUS reads.
+    write_busy_reads: usize = 0,
     /// An R1b command keeps the host busy until CTRL[9] resets it.
     hang_r1b: bool = false,
     hung: bool = false,
@@ -978,9 +995,14 @@ const FakeHost = struct {
     /// Error bits that the card puts in its status.
     status_errors: u32 = 0,
     status_polls: usize = 0,
+    /// The data write commands, in order.
+    write_log: [4]WriteCmd = undefined,
+    write_cmds: usize = 0,
     stops: usize = 0,
     /// A write that came while the card was programming an earlier block.
     writes_while_programming: usize = 0,
+
+    const WriteCmd = struct { index: u32, addr: u32, blocks: u32, first: u8 };
 
     fn descriptor(self: *FakeHost) struct { addr: u32, len: u32 } {
         // Direct single-buffer DMA (matches armDescriptor): ADMA_ADDR is the
@@ -1110,6 +1132,12 @@ const FakeHost = struct {
             // Record the data command's address before any trailing CMD12
             // (STOP_TRANSMISSION, arg 0) overwrites cmd_arg.
             self.last_addr = self.cmd_arg;
+            if (!is_read) {
+                const src: [*]const u8 = @ptrFromInt(self.adma);
+                self.write_log[self.write_cmds % 4] = .{ .index = index, .addr = self.adma, .blocks = self.blk_count, .first = src[0] };
+                self.write_cmds += 1;
+                self.busy_reads = self.write_busy_reads;
+            }
             self.dataPhase(is_read);
         }
     }
@@ -1461,7 +1489,8 @@ test "harbor_sdio waits for the card to finish a block before it writes the next
 
     var out: [1024]u8 = undefined;
     for (&out, 0..) |*b, i| b.* = @truncate(i *% 7);
-    try std.testing.expect(dev.block().writeBlocks(3, 2, &out));
+    try std.testing.expect(dev.block().writeBlocks(3, 1, out[0..512]));
+    try std.testing.expect(dev.block().writeBlocks(4, 1, out[512..1024]));
     try std.testing.expectEqual(@as(usize, 2), host.writes);
     try std.testing.expectEqual(@as(usize, 0), host.writes_while_programming);
     // Each block takes three busy answers and one ready answer.
@@ -1788,4 +1817,87 @@ test "harbor_sdio fails an R1b timeout when the card is not ready in the transfe
         dev.* = bind(host.mmio(), .{ .freq = 50_000_000, .now_us = stepNow });
         try std.testing.expect(!dev.cardPresent());
     }
+}
+
+// A buffer that the DMA engine reaches, for a transfer with no copy.
+var low_data: ?[]align(8) u8 = null;
+
+fn lowBuffer() ?[]align(8) u8 {
+    if (low_data) |b| return b;
+    if (@sizeOf(usize) <= 4 or builtin.os.tag != .linux) return null;
+    const mem = std.posix.mmap(
+        @ptrFromInt(0x3100_0000),
+        0x20000,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true },
+        -1,
+        0,
+    ) catch return null;
+    low_data = @alignCast(mem);
+    return low_data;
+}
+
+test "harbor_sdio writes many blocks with one CMD25 from the buffer of the caller" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const data = lowBuffer() orelse return error.SkipZigTest;
+    var host = FakeHost{};
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    const polls = host.status_polls;
+    try std.testing.expect(dev.block().writeBlocks(3, 40, data[0 .. 40 * 512]));
+    try std.testing.expectEqual(@as(usize, 1), host.write_cmds);
+    try std.testing.expectEqual(@as(u32, HarborSdio.WRITE_MULTIPLE), host.write_log[0].index);
+    try std.testing.expectEqual(@as(u32, 40), host.write_log[0].blocks);
+    try std.testing.expectEqual(@intFromPtr(data.ptr), host.write_log[0].addr);
+    try std.testing.expectEqual(@as(usize, 1), host.stops);
+    try std.testing.expectEqual(@as(usize, 1), host.status_polls - polls);
+}
+
+test "harbor_sdio splits a write that is longer than one DMA transfer" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const data = lowBuffer() orelse return error.SkipZigTest;
+    var host = FakeHost{};
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    try std.testing.expect(dev.block().writeBlocks(3, 128, data[0 .. 128 * 512]));
+    try std.testing.expectEqual(@as(usize, 2), host.write_cmds);
+    try std.testing.expectEqual(@as(u32, 127), host.write_log[0].blocks);
+    // The last block goes alone, so it uses CMD24 and needs no CMD12.
+    try std.testing.expectEqual(@as(u32, HarborSdio.WRITE_SINGLE), host.write_log[1].index);
+    try std.testing.expectEqual(@intFromPtr(data.ptr) + 127 * 512, host.write_log[1].addr);
+    try std.testing.expectEqual(@as(u32, 130), host.last_addr);
+    try std.testing.expectEqual(@as(usize, 1), host.stops);
+}
+
+test "harbor_sdio writes an unaligned buffer through the bounce buffer" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const data = lowBuffer() orelse return error.SkipZigTest;
+    var host = FakeHost{};
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    for (data[0 .. 40 * 512 + 1], 0..) |*b, i| b.* = @truncate(i / 512);
+    try std.testing.expect(dev.block().writeBlocks(3, 40, data[1 .. 40 * 512 + 1]));
+    try std.testing.expectEqual(@as(usize, 3), host.write_cmds);
+    for ([_]u32{ 16, 16, 8 }, [_]u8{ 0, 16, 32 }, host.write_log[0..3]) |blocks, first, w| {
+        try std.testing.expectEqual(blocks, w.blocks);
+        try std.testing.expectEqual(first, w.first);
+        try std.testing.expectEqual(@intFromPtr(&dev.bounce), w.addr);
+    }
+}
+
+test "harbor_sdio stops the card after a failed CMD25" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const data = lowBuffer() orelse return error.SkipZigTest;
+    var host = FakeHost{ .reject_writes = HarborSdio.CS_STATE_RECEIVE };
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    try std.testing.expect(!dev.block().writeBlocks(3, 40, data[0 .. 40 * 512]));
+    try std.testing.expectEqual(@as(usize, 1), host.write_cmds);
+    try std.testing.expectEqual(@as(usize, 1), host.stops);
+    try std.testing.expect(dev.fault.int_status & HarborSdio.I_WRITE_ERR != 0);
+}
+
+test "harbor_sdio waits out a long busy in a write" {
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const data = lowBuffer() orelse return error.SkipZigTest;
+    var host = FakeHost{};
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    host.write_busy_reads = LONG_BUSY_READS;
+    try std.testing.expect(dev.block().writeBlocks(3, 1, data[0..512]));
 }
