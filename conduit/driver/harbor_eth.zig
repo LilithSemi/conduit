@@ -95,6 +95,7 @@ const STATUS_RX_RUNNING: u32 = 1 << 1;
 const STATUS_TX_RING_ERR: u32 = 1 << 2;
 const STATUS_RX_RING_ERR: u32 = 1 << 3;
 const STATUS_ERRORS: u32 = 0b1111 << 2;
+const STATUS_PHY_RESET: u32 = 1 << 12;
 
 const MDIO_PHY_SHIFT = 5;
 const MDIO_WRITE: u32 = 1 << 10;
@@ -124,6 +125,7 @@ const SSR_FULL_DUPLEX: u16 = 1 << 13;
 const mdio_hz = 5_000_000;
 const mdio_timeout_us = 10_000;
 const stop_timeout_us = 50_000;
+const phy_reset_timeout_us = 100_000;
 const eth_header_len = 14;
 
 pub const HarborEth = struct {
@@ -160,6 +162,8 @@ pub const HarborEth = struct {
         // If the DMA does not stop, the ring writes in link reset the rings
         // again when the DMA is idle.
         _ = self.stop();
+        // The MAC holds the PHY in reset for a time after a SoC reset.
+        if (!self.waitClear(STATUS, STATUS_PHY_RESET, phy_reset_timeout_us)) return error.NoPhy;
         self.mmio.write(u32, MDIO_DIV, mdioDiv(self.opts.clock_hz));
 
         const id1 = self.mdioRead(PHY_ID1) orelse return error.NoPhy;
@@ -419,6 +423,8 @@ const FakeMac = struct {
     mdio_div: u32 = 0,
     mdio_busy_left: u32 = 0,
     mdio_stuck: bool = false,
+    /// STATUS shows the PHY reset hold for this many reads.
+    phy_reset_reads: u32 = 0,
     phy_addr: u5 = 7,
     phy: [32]u16 = phy_default,
     bmcr_written: u16 = 0,
@@ -463,7 +469,9 @@ const FakeMac = struct {
             CTRL => self.ctrl,
             STATUS => blk: {
                 const running = if (self.dma_stuck) STATUS_TX_RUNNING else self.ctrl & (STATUS_TX_RUNNING | STATUS_RX_RUNNING);
-                break :blk running | self.ring_err;
+                const hold: u32 = if (self.phy_reset_reads > 0) STATUS_PHY_RESET else 0;
+                if (self.phy_reset_reads > 0 and self.phy_reset_reads != std.math.maxInt(u32)) self.phy_reset_reads -= 1;
+                break :blk running | self.ring_err | hold;
             },
             INT_ENABLE => self.int_enable,
             MAC_LO => self.mac_lo,
@@ -650,6 +658,20 @@ test "harbor_eth init with descriptors other than 16 bytes gives BadId" {
     var fake = FakeMac{ .caps = CAPS_GIGABIT | 5 << CAPS_DESC_LOG2_SHIFT };
     var eth = try testEth(&fake, test_opts);
     try std.testing.expectError(error.BadId, eth.init());
+}
+
+test "harbor_eth init waits for the phy reset hold before mdio" {
+    var fake = FakeMac{ .phy_reset_reads = 20 };
+    var eth = try testEth(&fake, test_opts);
+    try eth.init();
+    try std.testing.expectEqual(@as(u32, 0), fake.phy_reset_reads);
+}
+
+test "harbor_eth init gives NoPhy and no mdio when the phy reset does not end" {
+    var fake = FakeMac{ .phy_reset_reads = std.math.maxInt(u32) };
+    var eth = try testEth(&fake, test_opts);
+    try std.testing.expectError(error.NoPhy, eth.init());
+    try std.testing.expectEqual(@as(u32, 0), fake.mdio_ctrl);
 }
 
 test "harbor_eth init without a phy gives NoPhy" {
