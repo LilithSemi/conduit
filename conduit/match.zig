@@ -10,7 +10,7 @@ const std = @import("std");
 /// `.gpio` -> `device.Gpio`, `.i2c` -> `device.I2c`, `.spi` -> `device.Spi`,
 /// `.rtc` -> `device.Rtc`, `.intc` -> `device.Intc`, `.watchdog` ->
 /// `device.Watchdog`, `.entropy` -> `device.Entropy`, `.temperature` ->
-/// `device.Temperature`, `.pwm` -> `device.Pwm`.
+/// `device.Temperature`, `.pwm` -> `device.Pwm`. `.net` has no contract yet.
 pub const Class = enum {
     uart,
     block,
@@ -29,6 +29,7 @@ pub const Class = enum {
     flash,
     sdram,
     tpm,
+    net,
 };
 
 /// A device identifier: a DT `compatible` string or an ACPI `_HID`/`_CID`.

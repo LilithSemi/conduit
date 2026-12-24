@@ -89,6 +89,7 @@ pub const driver = struct {
     pub const gicv2 = @import("conduit/driver/gicv2.zig");
     pub const gicv3 = @import("conduit/driver/gicv3.zig");
     pub const harbor_sdio = @import("conduit/driver/harbor_sdio.zig");
+    pub const harbor_eth = @import("conduit/driver/harbor_eth.zig");
     pub const sd_spi = @import("conduit/driver/sd_spi.zig");
     pub const virtio_blk = @import("conduit/driver/virtio_blk.zig");
     pub const virtio_gpu = @import("conduit/driver/virtio_gpu.zig");
@@ -142,6 +143,7 @@ pub const all_matchers = [_]Matcher{
     driver.gicv2.matcher,
     driver.gicv3.matcher,
     driver.harbor_sdio.matcher,
+    driver.harbor_eth.matcher,
     driver.sd_spi.matcher,
     driver.virtio_blk.matcher,
     driver.goldfish_rtc.matcher,
@@ -174,6 +176,7 @@ test {
         driver.sf32lb52_hpsys_cfg, driver.sf32lb52_hpsys_aon, driver.sf32lb52_pdm,        driver.sf32lb52_pmuc,
         driver.sf32lb52_rtc,       driver.sf32lb52_pinmux,    driver.sf32lb52_spi,        driver.sf32lb52_trng,
         driver.sf32lb52_tsen,      driver.sf32lb52_timer,     driver.sf32lb52_usart,      driver.sf32lb52_wdt,
+        driver.harbor_eth,
     }) |d| _ = d;
     if (config.have_dtree) _ = backend.dtree;
     if (config.have_almanac) _ = backend.almanac;
