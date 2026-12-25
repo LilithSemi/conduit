@@ -613,6 +613,18 @@ pub fn bind3d(mmio: Mmio) Virtio {
     return v;
 }
 
+/// Fill a `Virtio` over a modern virtio-pci function.
+pub fn bindPci(pci: virtio_transport.Pci) Virtio {
+    return .{ .transport = .{ .pci = pci } };
+}
+
+/// Like `bindPci`, with the VIRTIO_GPU_F_VIRGL request of `bind3d`.
+pub fn bind3dPci(pci: virtio_transport.Pci) Virtio {
+    var v = bindPci(pci);
+    v.want_virgl = true;
+    return v;
+}
+
 /// A read-only byte view of a packed wire struct, for `submit`.
 fn asBytes(ptr: anytype) []const u8 {
     const T = @typeInfo(@TypeOf(ptr)).pointer.child;

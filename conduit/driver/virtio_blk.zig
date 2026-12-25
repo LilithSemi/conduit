@@ -153,3 +153,8 @@ pub const Virtio = struct {
 pub fn bind(mmio: Mmio) Virtio {
     return .{ .transport = .{ .mmio = .{ .regs = mmio } } };
 }
+
+/// Fill a `Virtio` over a modern virtio-pci function.
+pub fn bindPci(pci: virtio_transport.Pci) Virtio {
+    return .{ .transport = .{ .pci = pci } };
+}
