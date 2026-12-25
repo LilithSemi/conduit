@@ -372,6 +372,7 @@ pub const Virtio = struct {
 
         if (!virtio_transport.waitUsed(&self.used.idx, self.last_used, self.now_us)) {
             self.failed = true;
+            _ = self.transport.reset();
             return 0;
         }
         self.last_used = self.used.idx;
@@ -787,6 +788,7 @@ test "virtio_gpu: a command with no answer in 1 s fails and later commands fail 
     var fb: [16 * 16 * 4]u8 align(16) = undefined;
     try std.testing.expect(!v.setup(&fb, 16, 16));
     try std.testing.expect(v.failed);
+    try std.testing.expectEqual(@as(u32, 0), dev.status);
     try std.testing.expectEqual(@as(usize, 1), dev.notifies);
     try std.testing.expectEqual(@as(u32, 0), v.ctxCreate(1, "late"));
     try std.testing.expectEqual(@as(usize, 1), dev.notifies);

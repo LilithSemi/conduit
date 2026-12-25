@@ -127,6 +127,7 @@ pub const Virtio = struct {
 
         if (!virtio_transport.waitUsed(&self.used.idx, self.last_used, self.now_us)) {
             self.failed = true;
+            _ = self.transport.reset();
             return false;
         }
         self.last_used = self.used.idx;
@@ -256,6 +257,7 @@ test "virtio_blk: a request with no answer in 1 s fails and later reads fail at 
     const before = fake_clock_us;
     try std.testing.expect(!v.read(0, 1, &buf));
     try std.testing.expect(v.failed);
+    try std.testing.expectEqual(@as(u32, 0), disk.status);
     try std.testing.expect(fake_clock_us - before >= virtio_transport.REQUEST_TIMEOUT_US);
     try std.testing.expectEqual(@as(usize, 1), disk.notifies);
     try std.testing.expect(!v.read(0, 1, &buf));
