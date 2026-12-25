@@ -4,11 +4,11 @@
 //! to scanout 0. To present, it transfers the framebuffer to the host resource
 //! and flushes.
 //!
-//! The transport mirrors `virtio_blk.zig`. The transport covers the feature
-//! handshake, one split virtqueue, polled completion, `setQueueAddr` for
-//! QUEUE_DESC/DRIVER/DEVICE, and the notify. Only the queue index (the control
-//! queue) and the command payloads differ. The protocol is the ctrl_hdr plus the
-//! 2D command structs. It comes from Ferrite's working virtio-gpu driver.
+//! The transport is `virtio_transport.zig`. It covers the feature handshake,
+//! the queue registers and the notify, on virtio-mmio or modern virtio-pci.
+//! Only the queue index (the control queue) and the command payloads are
+//! specific to the GPU. The protocol is the ctrl_hdr plus the 2D command
+//! structs. It comes from Ferrite's working virtio-gpu driver.
 //!
 //! IMPORTANT: the device DMAs into this struct's embedded virtqueue and into
 //! the command request/response buffers. So the struct must live at a stable
@@ -21,9 +21,11 @@
 //!
 //! The framebuffer is B8G8R8X8 (little-endian u32 0x00RRGGBB), stride = w*4.
 
-const builtin = @import("builtin");
 const Mmio = @import("../mmio.zig");
 const match = @import("../match.zig");
+const virtio_transport = @import("virtio_transport.zig");
+
+pub const Transport = virtio_transport.Transport;
 
 pub const matcher = match.Matcher{
     // virtio-gpu is a display device, but conduit has no .display class yet. So
@@ -34,33 +36,23 @@ pub const matcher = match.Matcher{
     .driver = "virtio_gpu",
 };
 
-const MAGIC: u32 = 0x74726976; // 'virt'
 const DEVICE_ID_GPU: u32 = 16;
 
-const R_MAGIC = 0x000;
-const R_VERSION = 0x004;
-const R_DEVICE_ID = 0x008;
-const R_DEVICE_FEATURES = 0x010;
-const R_DEVICE_FEATURES_SEL = 0x014;
-const R_DRIVER_FEATURES = 0x020;
-const R_DRIVER_FEATURES_SEL = 0x024;
-const R_QUEUE_SEL = 0x030;
-const R_QUEUE_NUM_MAX = 0x034;
-const R_QUEUE_NUM = 0x038;
-const R_QUEUE_READY = 0x044;
-const R_QUEUE_NOTIFY = 0x050;
-const R_INTERRUPT_STATUS = 0x060;
-const R_INTERRUPT_ACK = 0x064;
-const R_STATUS = 0x070;
-const R_QUEUE_DESC_LOW = 0x080;
-const R_QUEUE_DRIVER_LOW = 0x090;
-const R_QUEUE_DEVICE_LOW = 0x0a0;
-const R_CONFIG = 0x100;
+// The fake device in the tests answers these virtio-mmio registers.
+const MAGIC = virtio_transport.Mmio.MAGIC;
+const R_MAGIC = virtio_transport.Mmio.R_MAGIC;
+const R_VERSION = virtio_transport.Mmio.R_VERSION;
+const R_DEVICE_ID = virtio_transport.Mmio.R_DEVICE_ID;
+const R_QUEUE_NUM_MAX = virtio_transport.Mmio.R_QUEUE_NUM_MAX;
+const R_QUEUE_READY = virtio_transport.Mmio.R_QUEUE_READY;
+const R_QUEUE_NOTIFY = virtio_transport.Mmio.R_QUEUE_NOTIFY;
+const R_INTERRUPT_STATUS = virtio_transport.Mmio.R_INTERRUPT_STATUS;
+const R_STATUS = virtio_transport.Mmio.R_STATUS;
 
-const S_ACKNOWLEDGE: u32 = 1;
-const S_DRIVER: u32 = 2;
-const S_DRIVER_OK: u32 = 4;
-const S_FEATURES_OK: u32 = 8;
+const S_ACKNOWLEDGE: u8 = 1;
+const S_DRIVER: u8 = 2;
+const S_DRIVER_OK: u8 = 4;
+const S_FEATURES_OK: u8 = 8;
 
 const F_VERSION_1_HI: u32 = 1; // VIRTIO_F_VERSION_1 = bit 32
 // VIRTIO_GPU_F_VIRGL = feature bit 0 (low dword). The driver accepts it to
@@ -69,7 +61,7 @@ const F_VERSION_1_HI: u32 = 1; // VIRTIO_F_VERSION_1 = bit 32
 const F_VIRGL_LO: u32 = 1 << 0;
 
 // The control queue is queue 0. This driver does not use the cursor queue (1).
-const VQ_CONTROL: u32 = 0;
+const VQ_CONTROL: u16 = 0;
 const QSIZE = 8;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -239,7 +231,7 @@ const RESP_CAP = @sizeOf(RespDisplayInfo);
 pub const Display = struct { width: u32 = 0, height: u32 = 0 };
 
 pub const Virtio = struct {
-    mmio: Mmio,
+    transport: Transport,
     present_ok: bool = false,
     last_used: u16 = 0,
     // When true, `start` accepts VIRTIO_GPU_F_VIRGL, so the device exposes the 3D
@@ -262,68 +254,54 @@ pub const Virtio = struct {
     resp_buf: [RESP_CAP]u8 align(16) = undefined,
 
     /// Run the virtio handshake and program the control queue. Returns true if a
-    /// v2 virtio-gpu device is ready. Call it on the struct's final address.
+    /// modern virtio-gpu device is ready. Call it on the struct's final address.
     pub fn start(self: *Virtio) bool {
-        if (self.mmio.read(u32, R_MAGIC) != MAGIC) return false;
-        if (self.mmio.read(u32, R_DEVICE_ID) != DEVICE_ID_GPU) return false;
-        if (self.mmio.read(u32, R_VERSION) != 2) return false; // modern only
+        const t = &self.transport;
+        const id = t.deviceType() orelse return false;
+        if (id != DEVICE_ID_GPU) return false;
+        if (!t.reset()) return false;
 
-        self.mmio.write(u32, R_STATUS, 0); // reset
-        var status: u32 = S_ACKNOWLEDGE;
-        self.mmio.write(u32, R_STATUS, status);
+        var status: u8 = S_ACKNOWLEDGE;
+        t.setStatus(status);
         status |= S_DRIVER;
-        self.mmio.write(u32, R_STATUS, status);
+        t.setStatus(status);
 
         // Accept VIRTIO_F_VERSION_1 (high dword). For the 3D path also accept
         // VIRTIO_GPU_F_VIRGL (low dword bit 0) when the device offers it. The
         // plain 2D path declines all device-specific features (no VIRGL, no
         // EDID), because a 2D scanout needs none of them.
-        self.mmio.write(u32, R_DRIVER_FEATURES_SEL, 1);
-        self.mmio.write(u32, R_DRIVER_FEATURES, F_VERSION_1_HI);
-        self.mmio.write(u32, R_DRIVER_FEATURES_SEL, 0);
+        t.driverFeatures(1, F_VERSION_1_HI);
         var lo: u32 = 0;
-        if (self.want_virgl) {
-            self.mmio.write(u32, R_DEVICE_FEATURES_SEL, 0);
-            const dev_lo = self.mmio.read(u32, R_DEVICE_FEATURES);
-            if (dev_lo & F_VIRGL_LO != 0) {
-                lo |= F_VIRGL_LO;
-                self.virgl_ok = true;
-            }
+        if (self.want_virgl and t.deviceFeatures(0) & F_VIRGL_LO != 0) {
+            lo |= F_VIRGL_LO;
+            self.virgl_ok = true;
         }
-        self.mmio.write(u32, R_DRIVER_FEATURES_SEL, 0);
-        self.mmio.write(u32, R_DRIVER_FEATURES, lo);
+        t.driverFeatures(0, lo);
 
         status |= S_FEATURES_OK;
-        self.mmio.write(u32, R_STATUS, status);
-        if (self.mmio.read(u32, R_STATUS) & S_FEATURES_OK == 0) return false;
+        t.setStatus(status);
+        if (t.status() & S_FEATURES_OK == 0) return false;
 
-        self.mmio.write(u32, R_QUEUE_SEL, VQ_CONTROL);
-        if (self.mmio.read(u32, R_QUEUE_NUM_MAX) < QSIZE) return false;
-        self.mmio.write(u32, R_QUEUE_NUM, QSIZE);
+        t.selectQueue(VQ_CONTROL);
+        if (t.queueMax() < QSIZE) return false;
+        t.setQueueSize(QSIZE);
 
         self.avail = .{ .flags = 0, .idx = 0, .ring = @splat(0), .used_event = 0 };
         self.used = .{ .flags = 0, .idx = 0, .ring = @splat(.{ .id = 0, .len = 0 }), .avail_event = 0 };
         self.last_used = 0;
 
-        self.setQueueAddr(R_QUEUE_DESC_LOW, @intFromPtr(&self.desc));
-        self.setQueueAddr(R_QUEUE_DRIVER_LOW, @intFromPtr(&self.avail));
-        self.setQueueAddr(R_QUEUE_DEVICE_LOW, @intFromPtr(&self.used));
-        self.mmio.write(u32, R_QUEUE_READY, 1);
+        t.setQueueAddrs(@intFromPtr(&self.desc), @intFromPtr(&self.avail), @intFromPtr(&self.used));
+        if (!t.enableQueue()) return false;
 
         status |= S_DRIVER_OK;
-        self.mmio.write(u32, R_STATUS, status);
+        t.setStatus(status);
         self.present_ok = true;
         return true;
     }
 
-    fn setQueueAddr(self: *Virtio, off: usize, addr: usize) void {
-        self.mmio.write(u32, off, @truncate(addr));
-        self.mmio.write(u32, off + 4, @truncate(addr >> 32));
-    }
-
     /// Submit a request/response pair on the control queue. Block until the
     /// device returns the descriptor. This copies `req` into the DMA request
-    /// buffer. It returns the response header type (0 on timeout).
+    /// buffer. It returns the response header type.
     fn submit(self: *Virtio, req: []const u8, resp_len: usize) u32 {
         @memcpy(self.req_buf[0..req.len], req);
 
@@ -339,21 +317,7 @@ pub const Virtio = struct {
             .flags = VIRTQ_DESC_F_WRITE,
             .next = 0,
         };
-
-        self.avail.ring[self.avail.idx % QSIZE] = 0;
-        barrier();
-        self.avail.idx +%= 1;
-        barrier();
-        self.mmio.write(u32, R_QUEUE_NOTIFY, VQ_CONTROL);
-
-        while (@atomicLoad(u16, &self.used.idx, .acquire) == self.last_used) {
-            asm volatile ("" ::: .{ .memory = true });
-        }
-        self.last_used = self.used.idx;
-        self.mmio.write(u32, R_INTERRUPT_ACK, self.mmio.read(u32, R_INTERRUPT_STATUS));
-
-        const hdr: *align(16) const GpuHdr = @ptrCast(&self.resp_buf);
-        return hdr.type;
+        return self.kick();
     }
 
     /// Like `submit`, but chains a second device-readable descriptor (`extra`)
@@ -383,18 +347,23 @@ pub const Virtio = struct {
             .flags = VIRTQ_DESC_F_WRITE,
             .next = 0,
         };
+        return self.kick();
+    }
 
+    // Posts descriptor 0 on the control queue, notifies the device and waits
+    // until the device uses it. Gives the response type.
+    fn kick(self: *Virtio) u32 {
         self.avail.ring[self.avail.idx % QSIZE] = 0;
-        barrier();
+        virtio_transport.barrier();
         self.avail.idx +%= 1;
-        barrier();
-        self.mmio.write(u32, R_QUEUE_NOTIFY, VQ_CONTROL);
+        virtio_transport.barrier();
+        self.transport.notify(VQ_CONTROL);
 
         while (@atomicLoad(u16, &self.used.idx, .acquire) == self.last_used) {
             asm volatile ("" ::: .{ .memory = true });
         }
         self.last_used = self.used.idx;
-        self.mmio.write(u32, R_INTERRUPT_ACK, self.mmio.read(u32, R_INTERRUPT_STATUS));
+        self.transport.ackInterrupt();
 
         const hdr: *align(16) const GpuHdr = @ptrCast(&self.resp_buf);
         return hdr.type;
@@ -629,16 +598,19 @@ pub const virgl = struct {
     pub const Box = GpuBox;
 };
 
-/// Fill a `Virtio` over `mmio`. Call `start` once it is at its final address.
+/// Fill a `Virtio` over virtio-mmio registers. Call `start` once it is at its
+/// final address.
 pub fn bind(mmio: Mmio) Virtio {
-    return .{ .mmio = mmio };
+    return .{ .transport = .{ .mmio = .{ .regs = mmio } } };
 }
 
 /// Like `bind`, but requests the VIRTIO_GPU_F_VIRGL feature so `start` brings up
 /// the 3D command set (needs a virglrenderer-backed device). After `start`,
 /// check `virgl_ok` to confirm the device actually offered the feature.
 pub fn bind3d(mmio: Mmio) Virtio {
-    return .{ .mmio = mmio, .want_virgl = true };
+    var v = bind(mmio);
+    v.want_virgl = true;
+    return v;
 }
 
 /// A read-only byte view of a packed wire struct, for `submit`.
@@ -646,17 +618,6 @@ fn asBytes(ptr: anytype) []const u8 {
     const T = @typeInfo(@TypeOf(ptr)).pointer.child;
     const p: [*]const u8 = @ptrCast(ptr);
     return p[0..@sizeOf(T)];
-}
-
-/// A memory barrier. It orders virtqueue writes against the device. The compiler
-/// selects it per arch, so conduit compiles for any target.
-fn barrier() void {
-    switch (builtin.cpu.arch) {
-        .riscv64, .riscv32 => asm volatile ("fence" ::: .{ .memory = true }),
-        .aarch64 => asm volatile ("dsb sy" ::: .{ .memory = true }),
-        .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
-        else => asm volatile ("" ::: .{ .memory = true }),
-    }
 }
 
 const std = @import("std");
@@ -734,7 +695,7 @@ const fake = struct {
             }
 
             v.used.ring[v.used.idx % QSIZE] = .{ .id = head, .len = 0 };
-            barrier();
+            virtio_transport.barrier();
             v.used.idx +%= 1;
             self.last_avail +%= 1;
         }

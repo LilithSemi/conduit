@@ -93,6 +93,7 @@ pub const driver = struct {
     pub const sd_spi = @import("conduit/driver/sd_spi.zig");
     pub const virtio_blk = @import("conduit/driver/virtio_blk.zig");
     pub const virtio_gpu = @import("conduit/driver/virtio_gpu.zig");
+    pub const virtio_transport = @import("conduit/driver/virtio_transport.zig");
     pub const goldfish_rtc = @import("conduit/driver/goldfish_rtc.zig");
     pub const pl031 = @import("conduit/driver/pl031.zig");
     pub const albion_ftpm = @import("conduit/driver/albion_ftpm.zig");
@@ -176,7 +177,7 @@ test {
         driver.sf32lb52_hpsys_cfg, driver.sf32lb52_hpsys_aon, driver.sf32lb52_pdm,        driver.sf32lb52_pmuc,
         driver.sf32lb52_rtc,       driver.sf32lb52_pinmux,    driver.sf32lb52_spi,        driver.sf32lb52_trng,
         driver.sf32lb52_tsen,      driver.sf32lb52_timer,     driver.sf32lb52_usart,      driver.sf32lb52_wdt,
-        driver.harbor_eth,
+        driver.harbor_eth,         driver.virtio_transport,
     }) |d| _ = d;
     if (config.have_dtree) _ = backend.dtree;
     if (config.have_almanac) _ = backend.almanac;
