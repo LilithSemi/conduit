@@ -467,6 +467,22 @@ pub fn barrier() void {
     }
 }
 
+/// A request that the device does not use in this time fails.
+pub const REQUEST_TIMEOUT_US: u64 = 1_000_000;
+
+/// Waits until the device moves `used_idx` past `last`. With a clock, it gives
+/// false after `REQUEST_TIMEOUT_US`. With no clock, the wait has no limit.
+pub fn waitUsed(used_idx: *const u16, last: u16, now_us: ?*const fn () u64) bool {
+    const start_us = if (now_us) |now| now() else 0;
+    while (@atomicLoad(u16, used_idx, .acquire) == last) {
+        if (now_us) |now| {
+            if (now() -% start_us >= REQUEST_TIMEOUT_US) return false;
+        }
+        asm volatile ("" ::: .{ .memory = true });
+    }
+    return true;
+}
+
 const testing = std.testing;
 
 // A config space of 256 bytes. Each capability is 16 bytes, a notify one 20.

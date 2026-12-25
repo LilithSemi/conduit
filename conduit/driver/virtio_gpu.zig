@@ -27,6 +27,12 @@ const virtio_transport = @import("virtio_transport.zig");
 
 pub const Transport = virtio_transport.Transport;
 
+pub const Options = struct {
+    /// A clock in microseconds. With it, a command that the device does not
+    /// answer in 1 s fails, and the driver stops. With no clock, the wait has no limit.
+    now_us: ?*const fn () u64 = null,
+};
+
 pub const matcher = match.Matcher{
     // virtio-gpu is a display device, but conduit has no .display class yet. So
     // discovery uses the same virtio,mmio compatible the device exposes. A
@@ -239,6 +245,9 @@ pub const Virtio = struct {
     // (and the 2D smoke) keep the exact handshake they had.
     want_virgl: bool = false,
     virgl_ok: bool = false,
+    now_us: ?*const fn () u64 = null,
+    /// A command timed out. Every later command fails at once.
+    failed: bool = false,
 
     // Bound framebuffer state. `setup` sets it.
     fb: [*]u8 = undefined,
@@ -301,8 +310,9 @@ pub const Virtio = struct {
 
     /// Submit a request/response pair on the control queue. Block until the
     /// device returns the descriptor. This copies `req` into the DMA request
-    /// buffer. It returns the response header type.
+    /// buffer. It returns the response header type, 0 when the device does not answer.
     fn submit(self: *Virtio, req: []const u8, resp_len: usize) u32 {
+        if (self.failed) return 0;
         @memcpy(self.req_buf[0..req.len], req);
 
         self.desc[0] = .{
@@ -327,6 +337,7 @@ pub const Virtio = struct {
     /// must already live in DMA-coherent memory, so the caller passes a pointer
     /// into such a buffer. Returns the response type.
     fn submit2(self: *Virtio, req: []const u8, extra: []const u8, resp_len: usize) u32 {
+        if (self.failed) return 0;
         @memcpy(self.req_buf[0..req.len], req);
 
         self.desc[0] = .{
@@ -359,8 +370,9 @@ pub const Virtio = struct {
         virtio_transport.barrier();
         self.transport.notify(VQ_CONTROL);
 
-        while (@atomicLoad(u16, &self.used.idx, .acquire) == self.last_used) {
-            asm volatile ("" ::: .{ .memory = true });
+        if (!virtio_transport.waitUsed(&self.used.idx, self.last_used, self.now_us)) {
+            self.failed = true;
+            return 0;
         }
         self.last_used = self.used.idx;
         self.transport.ackInterrupt();
@@ -598,10 +610,14 @@ pub const virgl = struct {
     pub const Box = GpuBox;
 };
 
-/// Fill a `Virtio` over virtio-mmio registers. Call `start` once it is at its
-/// final address.
+/// Fill a `Virtio` over `transport`. Call `start` once it is at its final address.
+pub fn bindTransport(transport: Transport, opts: Options) Virtio {
+    return .{ .transport = transport, .now_us = opts.now_us };
+}
+
+/// Fill a `Virtio` over virtio-mmio registers, with no clock.
 pub fn bind(mmio: Mmio) Virtio {
-    return .{ .transport = .{ .mmio = .{ .regs = mmio } } };
+    return bindTransport(.{ .mmio = .{ .regs = mmio } }, .{});
 }
 
 /// Like `bind`, but requests the VIRTIO_GPU_F_VIRGL feature so `start` brings up
@@ -613,9 +629,9 @@ pub fn bind3d(mmio: Mmio) Virtio {
     return v;
 }
 
-/// Fill a `Virtio` over a modern virtio-pci function.
+/// Fill a `Virtio` over a modern virtio-pci function, with no clock.
 pub fn bindPci(pci: virtio_transport.Pci) Virtio {
-    return .{ .transport = .{ .pci = pci } };
+    return bindTransport(.{ .pci = pci }, .{});
 }
 
 /// Like `bindPci`, with the VIRTIO_GPU_F_VIRGL request of `bind3d`.
@@ -649,6 +665,8 @@ const fake = struct {
     saw_scanout: bool = false,
     saw_transfer: bool = false,
     saw_flush: bool = false,
+    answer: bool = true,
+    notifies: usize = 0,
 
     fn read(ctx: ?*anyopaque, off: usize, width: Mmio.Width) u64 {
         _ = width;
@@ -670,7 +688,10 @@ const fake = struct {
         switch (off) {
             R_STATUS => self.status = @truncate(val),
             R_QUEUE_READY => self.queue_ready = @truncate(val),
-            R_QUEUE_NOTIFY => self.serviceQueue(),
+            R_QUEUE_NOTIFY => {
+                self.notifies += 1;
+                if (self.answer) self.serviceQueue();
+            },
             else => {},
         }
     }
@@ -749,4 +770,24 @@ test "virtio_gpu: setup is rejected before start completes the resource path" {
     dev.v = &v;
     try std.testing.expect(v.start());
     try std.testing.expect(!v.present());
+}
+
+var gpu_clock_us: u64 = 0;
+
+fn gpuNow() u64 {
+    gpu_clock_us += 100_000;
+    return gpu_clock_us;
+}
+
+test "virtio_gpu: a command with no answer in 1 s fails and later commands fail at once" {
+    var dev = fake{ .answer = false };
+    var v = bindTransport(.{ .mmio = .{ .regs = dev.mmio() } }, .{ .now_us = gpuNow });
+    dev.v = &v;
+    try std.testing.expect(v.start());
+    var fb: [16 * 16 * 4]u8 align(16) = undefined;
+    try std.testing.expect(!v.setup(&fb, 16, 16));
+    try std.testing.expect(v.failed);
+    try std.testing.expectEqual(@as(usize, 1), dev.notifies);
+    try std.testing.expectEqual(@as(u32, 0), v.ctxCreate(1, "late"));
+    try std.testing.expectEqual(@as(usize, 1), dev.notifies);
 }

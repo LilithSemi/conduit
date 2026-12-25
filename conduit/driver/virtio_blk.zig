@@ -19,6 +19,12 @@ const virtio_transport = @import("virtio_transport.zig");
 
 pub const Transport = virtio_transport.Transport;
 
+pub const Options = struct {
+    /// A clock in microseconds. With it, a request that the device does not
+    /// use in 1 s fails, and the driver stops. With no clock, the wait has no limit.
+    now_us: ?*const fn () u64 = null,
+};
+
 pub const matcher = match.Matcher{
     .class = .block,
     .dt_compatible = &.{"virtio,mmio"},
@@ -50,6 +56,9 @@ pub const Virtio = struct {
     transport: Transport,
     present: bool = false,
     last_used: u16 = 0,
+    now_us: ?*const fn () u64 = null,
+    /// A request timed out. Every later request fails at once.
+    failed: bool = false,
 
     desc: [QSIZE]Desc align(16) = undefined,
     avail: Avail align(16) = undefined,
@@ -116,8 +125,9 @@ pub const Virtio = struct {
         virtio_transport.barrier();
         self.transport.notify(0);
 
-        while (@atomicLoad(u16, &self.used.idx, .acquire) == self.last_used) {
-            asm volatile ("" ::: .{ .memory = true });
+        if (!virtio_transport.waitUsed(&self.used.idx, self.last_used, self.now_us)) {
+            self.failed = true;
+            return false;
         }
         self.last_used = self.used.idx;
         self.transport.ackInterrupt();
@@ -125,9 +135,9 @@ pub const Virtio = struct {
         return self.req_status == 0;
     }
 
-    fn readBlocksImpl(ctx: ?*anyopaque, lba: u64, count: u32, buf: [*]u8) bool {
-        const self: *Virtio = @ptrCast(@alignCast(ctx));
-        if (!self.present) return false;
+    /// Reads `count` sectors at `lba` into `buf`.
+    pub fn read(self: *Virtio, lba: u64, count: u32, buf: [*]u8) bool {
+        if (!self.present or self.failed) return false;
         var done: u32 = 0;
         while (done < count) {
             const n: u32 = @min(CHUNK, count - done);
@@ -135,6 +145,11 @@ pub const Virtio = struct {
             done += n;
         }
         return true;
+    }
+
+    fn readBlocksImpl(ctx: ?*anyopaque, lba: u64, count: u32, buf: [*]u8) bool {
+        const self: *Virtio = @ptrCast(@alignCast(ctx));
+        return self.read(lba, count, buf);
     }
 
     /// Present the disk as a generic block device.
@@ -148,13 +163,101 @@ pub const Virtio = struct {
     }
 };
 
-/// Fill a `Virtio` over virtio-mmio registers. Call `start` once it is at its
-/// final address.
-pub fn bind(mmio: Mmio) Virtio {
-    return .{ .transport = .{ .mmio = .{ .regs = mmio } } };
+/// Fill a `Virtio` over `transport`. Call `start` once it is at its final address.
+pub fn bindTransport(transport: Transport, opts: Options) Virtio {
+    return .{ .transport = transport, .now_us = opts.now_us };
 }
 
-/// Fill a `Virtio` over a modern virtio-pci function.
+/// Fill a `Virtio` over virtio-mmio registers, with no clock.
+pub fn bind(mmio: Mmio) Virtio {
+    return bindTransport(.{ .mmio = .{ .regs = mmio } }, .{});
+}
+
+/// Fill a `Virtio` over a modern virtio-pci function, with no clock.
 pub fn bindPci(pci: virtio_transport.Pci) Virtio {
-    return .{ .transport = .{ .pci = pci } };
+    return bindTransport(.{ .pci = pci }, .{});
+}
+
+const std = @import("std");
+
+// A virtio-mmio block device with 64 sectors. With `answer`, each notify
+// completes the request with status 0.
+const FakeDisk = struct {
+    v: *Virtio = undefined,
+    status: u32 = 0,
+    answer: bool = true,
+    notifies: usize = 0,
+
+    const R = virtio_transport.Mmio;
+
+    fn read(ctx: ?*anyopaque, off: usize, width: Mmio.Width) u64 {
+        _ = width;
+        const self: *FakeDisk = @ptrCast(@alignCast(ctx.?));
+        return switch (off) {
+            R.R_MAGIC => R.MAGIC,
+            R.R_VERSION => 2,
+            R.R_DEVICE_ID => DEVICE_ID_BLOCK,
+            R.R_QUEUE_NUM_MAX => QSIZE,
+            R.R_STATUS => self.status,
+            R.R_CONFIG => 64,
+            else => 0,
+        };
+    }
+
+    fn write(ctx: ?*anyopaque, off: usize, width: Mmio.Width, val: u64) void {
+        _ = width;
+        const self: *FakeDisk = @ptrCast(@alignCast(ctx.?));
+        switch (off) {
+            R.R_STATUS => self.status = @truncate(val),
+            R.R_QUEUE_NOTIFY => {
+                self.notifies += 1;
+                if (self.answer) self.complete();
+            },
+            else => {},
+        }
+    }
+
+    fn complete(self: *FakeDisk) void {
+        const v = self.v;
+        v.req_status = 0;
+        v.used.ring[v.used.idx % QSIZE] = .{ .id = 0, .len = 0 };
+        v.used.idx +%= 1;
+    }
+
+    fn mmio(self: *FakeDisk) Mmio {
+        return .{ .ctx = self, .base = 0, .read_fn = read, .write_fn = write };
+    }
+};
+
+var fake_clock_us: u64 = 0;
+
+fn fakeNow() u64 {
+    fake_clock_us += 100_000;
+    return fake_clock_us;
+}
+
+test "virtio_blk: a read completes on a device that answers" {
+    var disk = FakeDisk{};
+    var v = bindTransport(.{ .mmio = .{ .regs = disk.mmio() } }, .{ .now_us = fakeNow });
+    disk.v = &v;
+    try std.testing.expect(v.start());
+    try std.testing.expectEqual(@as(u64, 64), v.capacity());
+    var buf: [512]u8 = undefined;
+    try std.testing.expect(v.read(0, 1, &buf));
+    try std.testing.expect(!v.failed);
+}
+
+test "virtio_blk: a request with no answer in 1 s fails and later reads fail at once" {
+    var disk = FakeDisk{ .answer = false };
+    var v = bindTransport(.{ .mmio = .{ .regs = disk.mmio() } }, .{ .now_us = fakeNow });
+    disk.v = &v;
+    try std.testing.expect(v.start());
+    var buf: [512]u8 = undefined;
+    const before = fake_clock_us;
+    try std.testing.expect(!v.read(0, 1, &buf));
+    try std.testing.expect(v.failed);
+    try std.testing.expect(fake_clock_us - before >= virtio_transport.REQUEST_TIMEOUT_US);
+    try std.testing.expectEqual(@as(usize, 1), disk.notifies);
+    try std.testing.expect(!v.read(0, 1, &buf));
+    try std.testing.expectEqual(@as(usize, 1), disk.notifies);
 }
