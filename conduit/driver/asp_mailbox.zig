@@ -45,9 +45,10 @@ const status_bad_length: u32 = 1 << 3;
 const status_bad_write: u32 = 1 << 4;
 const status_clearing: u32 = 1 << 5;
 const status_closed: u32 = 1 << 6;
+// A write of 1 to these bits in STATUS clears them.
+const status_clearable = status_reply | status_restarted | status_bad_length | status_bad_write;
 
 const host_send: u32 = 1 << 0;
-const host_acknowledge: u32 = 1 << 1;
 const asp_reply: u32 = 1 << 0;
 const asp_close: u32 = 1 << 1;
 
@@ -250,50 +251,54 @@ pub const SendError = error{ BadLength, Closed, Restarted, Clearing, Busy, BadWr
 /// The host side of a channel.
 pub const Host = struct {
     channel: Channel,
+    // The status bits that the driver reported and did not clear yet.
+    reported: u32 = 0,
 
     /// Binds the channel and clears the status that an earlier user or the
     /// reset left.
     pub fn bind(mmio: Mmio, index: u32) ?Host {
-        const self = Host{ .channel = Channel.bind(mmio, index) orelse return null };
-        self.acknowledge();
-        return self;
+        const channel = Channel.bind(mmio, index) orelse return null;
+        channel.set(reg.status, channel.get(reg.status) & status_clearable);
+        return .{ .channel = channel };
     }
 
-    /// Gives a message to the ASP. After `error.Restarted`, the ASP has lost
-    /// its state: call `acknowledge` before the next send.
-    pub fn send(self: Host, message: []const u8) SendError!void {
+    /// Gives a message to the ASP. An old reply or error status goes away.
+    /// After `error.Restarted`, the ASP has lost its state: call `acknowledge`
+    /// before the next send.
+    pub fn send(self: *Host, message: []const u8) SendError!void {
         if (!Channel.validLength(message.len)) return error.BadLength;
         var status = self.channel.get(reg.status);
         var polls: u32 = clear_polls;
         while (status & status_clearing != 0 and polls > 0) : (polls -= 1)
             status = self.channel.get(reg.status);
         if (status & status_closed != 0) return error.Closed;
-        if (status & status_restarted != 0) return error.Restarted;
+        if (status & status_restarted != 0) return self.report(SendError, status_restarted, error.Restarted);
         if (status & status_clearing != 0) return error.Clearing;
         if (status & status_asp_owns != 0) return error.Busy;
-        if (status & (status_reply | status_bad_length | status_bad_write) != 0) self.acknowledge();
 
         self.channel.store(message);
         self.channel.set(reg.control, host_send);
+        // A send that the hardware takes clears these.
+        self.reported &= status_restarted;
 
         status = self.channel.get(reg.status);
         if (status & status_closed != 0) return error.Closed;
-        if (status & status_restarted != 0) return error.Restarted;
-        if (status & status_bad_write != 0) return error.BadWrite;
-        if (status & status_bad_length != 0) return error.BadLength;
+        if (status & status_restarted != 0) return self.report(SendError, status_restarted, error.Restarted);
+        if (status & status_bad_write != 0) return self.report(SendError, status_bad_write, error.BadWrite);
+        if (status & status_bad_length != 0) return self.report(SendError, status_bad_length, error.BadLength);
     }
 
-    pub fn poll(self: Host) Outcome {
+    pub fn poll(self: *Host) Outcome {
         const status = self.channel.get(reg.status);
         if (status & status_closed != 0) return .closed;
-        if (status & status_restarted != 0) return .restarted;
-        if (status & status_bad_length != 0) return .bad_length;
-        if (status & status_reply != 0) return .reply;
+        if (status & status_restarted != 0) return self.report(Outcome, status_restarted, .restarted);
+        if (status & status_bad_length != 0) return self.report(Outcome, status_bad_length, .bad_length);
+        if (status & status_reply != 0) return self.report(Outcome, status_reply, .reply);
         return .pending;
     }
 
     /// Polls until the outcome is not `pending` or the limit ends.
-    pub fn wait(self: Host, limit: Limit) Outcome {
+    pub fn wait(self: *Host, limit: Limit) Outcome {
         var polls: u32 = 0;
         const end = switch (limit) {
             .polls => 0,
@@ -312,22 +317,30 @@ pub const Host = struct {
 
     /// Copies the reply to `out`. `error.Lost` means that a reset or a close
     /// cleared the buffer during the copy.
-    pub fn read(self: Host, out: []u8) error{ NoReply, BadLength, BufferTooSmall, Lost }![]u8 {
+    pub fn read(self: *Host, out: []u8) error{ NoReply, BadLength, BufferTooSmall, Lost }![]u8 {
         const before = self.channel.get(reg.status);
         if (before & status_reply == 0 or before & status_asp_owns != 0) return error.NoReply;
         const message = try self.channel.load(out);
         if (self.channel.get(reg.status) & (status_restarted | status_closed) != 0) return error.Lost;
+        self.reported |= status_reply;
         return message;
     }
 
-    /// Clears the reply, restarted, bad length and bad write status.
-    pub fn acknowledge(self: Host) void {
-        self.channel.set(reg.control, host_acknowledge);
+    /// Clears the status that the driver reported. Status that came later
+    /// stays.
+    pub fn acknowledge(self: *Host) void {
+        self.channel.set(reg.status, self.reported);
+        self.reported = 0;
     }
 
     /// The interrupt is a level for reply, restarted and closed.
     pub fn enableInterrupt(self: Host, enable: bool) void {
         self.channel.set(reg.interrupt, @intFromBool(enable));
+    }
+
+    fn report(self: *Host, comptime T: type, bit: u32, value: T) T {
+        self.reported |= bit;
+        return value;
     }
 };
 
@@ -394,6 +407,12 @@ const Fake = struct {
         }
         const valid = self.length >= protocol.header_len and self.length <= buffer_len;
         switch (off) {
+            reg.status => if (!asp) {
+                if (value & 2 != 0) self.reply_waits = false;
+                if (value & 4 != 0) self.restarted = false;
+                if (value & 8 != 0) self.bad_length = false;
+                if (value & 16 != 0) self.bad_write = false;
+            },
             reg.length => if (owner) {
                 self.length = value;
             },
@@ -414,14 +433,13 @@ const Fake = struct {
                     self.clearing = 3;
                 }
             } else {
-                if (value & 2 != 0) {
-                    self.reply_waits = false;
-                    self.restarted = false;
-                    self.bad_length = false;
-                    self.bad_write = false;
-                }
                 if (value & 1 != 0 and owner and !self.closed and self.clearing == 0) {
-                    if (valid) self.asp_owns = true else self.bad_length = true;
+                    if (valid) {
+                        self.asp_owns = true;
+                        self.reply_waits = false;
+                        self.bad_length = false;
+                        self.bad_write = false;
+                    } else self.bad_length = true;
                 }
             },
             else => {},
@@ -463,7 +481,7 @@ test "asp_mailbox binds only a channel that exists" {
 
 test "asp_mailbox carries a request and a reply" {
     var fake = Fake{ .buffer = @splat(0xaa) };
-    const host = Host.bind(fake.host(), 0).?;
+    var host = Host.bind(fake.host(), 0).?;
     const asp = Asp.bind(fake.aspPort(), 0).?;
     var buf: [64]u8 = undefined;
     try std.testing.expect(!asp.pending());
@@ -495,7 +513,7 @@ test "asp_mailbox carries a request and a reply" {
 
 test "asp_mailbox refuses a bad length on each side" {
     var fake = Fake{};
-    const host = Host.bind(fake.host(), 0).?;
+    var host = Host.bind(fake.host(), 0).?;
     const asp = Asp.bind(fake.aspPort(), 0).?;
     var long: [buffer_len + 1]u8 = @splat(0);
     try std.testing.expectError(error.BadLength, host.send(long[0..7]));
@@ -516,7 +534,7 @@ test "asp_mailbox refuses a bad length on each side" {
 
 test "asp_mailbox waits for the clear of the buffer before a send" {
     var fake = Fake{};
-    const host = Host.bind(fake.host(), 0).?;
+    var host = Host.bind(fake.host(), 0).?;
     fake.clearing = 5;
     try host.send(&hello);
     try std.testing.expect(fake.asp_owns);
@@ -524,7 +542,7 @@ test "asp_mailbox waits for the clear of the buffer before a send" {
 
 test "asp_mailbox reports a restart to the host" {
     var fake = Fake{};
-    const host = Host.bind(fake.host(), 0).?;
+    var host = Host.bind(fake.host(), 0).?;
     try host.send(&hello);
     fake.reset();
     try std.testing.expectEqual(Outcome.restarted, host.wait(.{ .polls = 10 }));
@@ -535,7 +553,7 @@ test "asp_mailbox reports a restart to the host" {
 
 test "asp_mailbox reports a closed channel" {
     var fake = Fake{};
-    const host = Host.bind(fake.host(), 0).?;
+    var host = Host.bind(fake.host(), 0).?;
     const asp = Asp.bind(fake.aspPort(), 0).?;
     try host.send(&hello);
     asp.close();
@@ -553,7 +571,7 @@ fn fakeNow() u64 {
 
 test "asp_mailbox ends a wait at the limit of the caller" {
     var fake = Fake{};
-    const host = Host.bind(fake.host(), 0).?;
+    var host = Host.bind(fake.host(), 0).?;
     try host.send(&hello);
     try std.testing.expectEqual(Outcome.pending, host.wait(.{ .polls = 3 }));
     fake_us = 0;
@@ -583,4 +601,30 @@ test "asp_mailbox protocol messages keep their layout" {
     try std.testing.expectEqual(@as(?protocol.Hello, null), protocol.Hello.decode(reply[0..6]));
     const out = protocol.Hello.encode(&buf, &.{ .hello, .identity });
     try std.testing.expectEqualSlices(u8, &reply, out);
+}
+
+test "asp_mailbox acknowledges only what it reported" {
+    var fake = Fake{};
+    var host = Host.bind(fake.host(), 0).?;
+    try std.testing.expect(!fake.restarted);
+    const asp = Asp.bind(fake.aspPort(), 0).?;
+    try host.send(&hello);
+    try asp.reply(&hello);
+    try std.testing.expectEqual(Outcome.reply, host.poll());
+    // A restart that lands before the acknowledge stays visible.
+    fake.restarted = true;
+    host.acknowledge();
+    try std.testing.expectEqual(Outcome.restarted, host.poll());
+    host.acknowledge();
+    try std.testing.expectEqual(Outcome.pending, host.poll());
+}
+
+test "asp_mailbox sends over an old reply that nobody acknowledged" {
+    var fake = Fake{};
+    var host = Host.bind(fake.host(), 0).?;
+    const asp = Asp.bind(fake.aspPort(), 0).?;
+    try host.send(&hello);
+    try asp.reply(&hello);
+    try host.send(&hello);
+    try std.testing.expectEqual(Outcome.pending, host.poll());
 }
