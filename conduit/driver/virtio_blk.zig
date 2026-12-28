@@ -44,6 +44,8 @@ const QSIZE = 8;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTIO_BLK_T_IN: u32 = 0; // read
+const VIRTIO_BLK_T_OUT: u32 = 1; // write
+const F_RO: u32 = 1 << 5; // VIRTIO_BLK_F_RO
 const CHUNK: u32 = 128; // max sectors per request
 
 const Desc = extern struct { addr: u64, len: u32, flags: u16, next: u16 };
@@ -59,6 +61,8 @@ pub const Virtio = struct {
     now_us: ?*const fn () u64 = null,
     /// A request timed out. Every later request fails at once.
     failed: bool = false,
+    /// The device offers VIRTIO_BLK_F_RO, so it refuses writes.
+    read_only: bool = false,
 
     desc: [QSIZE]Desc align(16) = undefined,
     avail: Avail align(16) = undefined,
@@ -79,6 +83,7 @@ pub const Virtio = struct {
         status |= S_DRIVER;
         t.setStatus(status);
 
+        self.read_only = t.deviceFeatures(0) & F_RO != 0;
         // Accept exactly VIRTIO_F_VERSION_1. Decline device-specific features.
         t.driverFeatures(1, F_VERSION_1_HI);
         t.driverFeatures(0, 0);
@@ -111,12 +116,14 @@ pub const Virtio = struct {
         return @as(u64, lo) | (@as(u64, hi) << 32);
     }
 
-    fn readChunk(self: *Virtio, start_sector: u64, count: u32, buf: [*]u8) bool {
-        self.req_hdr = .{ .type = VIRTIO_BLK_T_IN, .reserved = 0, .sector = start_sector };
+    /// One request. For a read the device writes `buf`, for a write it reads it.
+    fn request(self: *Virtio, kind: u32, start_sector: u64, count: u32, buf: usize) bool {
+        self.req_hdr = .{ .type = kind, .reserved = 0, .sector = start_sector };
         self.req_status = 0xff;
 
+        const data_flags: u16 = if (kind == VIRTIO_BLK_T_IN) VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE else VIRTQ_DESC_F_NEXT;
         self.desc[0] = .{ .addr = @intFromPtr(&self.req_hdr), .len = @sizeOf(ReqHdr), .flags = VIRTQ_DESC_F_NEXT, .next = 1 };
-        self.desc[1] = .{ .addr = @intFromPtr(buf), .len = count * 512, .flags = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, .next = 2 };
+        self.desc[1] = .{ .addr = buf, .len = count * 512, .flags = data_flags, .next = 2 };
         self.desc[2] = .{ .addr = @intFromPtr(&self.req_status), .len = 1, .flags = VIRTQ_DESC_F_WRITE, .next = 0 };
 
         self.avail.ring[self.avail.idx % QSIZE] = 0;
@@ -142,7 +149,19 @@ pub const Virtio = struct {
         var done: u32 = 0;
         while (done < count) {
             const n: u32 = @min(CHUNK, count - done);
-            if (!self.readChunk(lba + done, n, buf + @as(usize, done) * 512)) return false;
+            if (!self.request(VIRTIO_BLK_T_IN, lba + done, n, @intFromPtr(buf) + @as(usize, done) * 512)) return false;
+            done += n;
+        }
+        return true;
+    }
+
+    /// Writes `count` sectors at `lba` from `buf`. A read-only device gives false.
+    pub fn write(self: *Virtio, lba: u64, count: u32, buf: [*]const u8) bool {
+        if (!self.present or self.failed or self.read_only) return false;
+        var done: u32 = 0;
+        while (done < count) {
+            const n: u32 = @min(CHUNK, count - done);
+            if (!self.request(VIRTIO_BLK_T_OUT, lba + done, n, @intFromPtr(buf) + @as(usize, done) * 512)) return false;
             done += n;
         }
         return true;
@@ -153,6 +172,11 @@ pub const Virtio = struct {
         return self.read(lba, count, buf);
     }
 
+    fn writeBlocksImpl(ctx: ?*anyopaque, lba: u64, count: u32, buf: [*]const u8) bool {
+        const self: *Virtio = @ptrCast(@alignCast(ctx));
+        return self.write(lba, count, buf);
+    }
+
     /// Present the disk as a generic block device.
     pub fn block(self: *Virtio) Block {
         return .{
@@ -160,6 +184,7 @@ pub const Virtio = struct {
             .block_size = 512,
             .num_blocks = self.capacity(),
             .read_blocks = readBlocksImpl,
+            .write_blocks = if (self.read_only) null else writeBlocksImpl,
         };
     }
 };
@@ -188,6 +213,9 @@ const FakeDisk = struct {
     status: u32 = 0,
     answer: bool = true,
     notifies: usize = 0,
+    features: u32 = 0,
+    last_type: u32 = 0xff,
+    last_flags: u16 = 0,
 
     const R = virtio_transport.Mmio;
 
@@ -201,6 +229,7 @@ const FakeDisk = struct {
             R.R_QUEUE_NUM_MAX => QSIZE,
             R.R_STATUS => self.status,
             R.R_CONFIG => 64,
+            R.R_DEVICE_FEATURES => self.features,
             else => 0,
         };
     }
@@ -220,6 +249,8 @@ const FakeDisk = struct {
 
     fn complete(self: *FakeDisk) void {
         const v = self.v;
+        self.last_type = v.req_hdr.type;
+        self.last_flags = v.desc[1].flags;
         v.req_status = 0;
         v.used.ring[v.used.idx % QSIZE] = .{ .id = 0, .len = 0 };
         v.used.idx +%= 1;
@@ -262,4 +293,32 @@ test "virtio_blk: a request with no answer in 1 s fails and later reads fail at 
     try std.testing.expectEqual(@as(usize, 1), disk.notifies);
     try std.testing.expect(!v.read(0, 1, &buf));
     try std.testing.expectEqual(@as(usize, 1), disk.notifies);
+}
+
+test "virtio_blk: a write gives the device a buffer to read" {
+    var disk = FakeDisk{};
+    var v = bindTransport(.{ .mmio = .{ .regs = disk.mmio() } }, .{ .now_us = fakeNow });
+    disk.v = &v;
+    try std.testing.expect(v.start());
+    const blk = v.block();
+    try std.testing.expect(blk.writable());
+    const buf: [512]u8 = @splat(0x5a);
+    try std.testing.expect(blk.writeBlocks(3, 1, &buf));
+    try std.testing.expectEqual(VIRTIO_BLK_T_OUT, disk.last_type);
+    try std.testing.expectEqual(VIRTQ_DESC_F_NEXT, disk.last_flags);
+    var back: [512]u8 = undefined;
+    try std.testing.expect(v.read(3, 1, &back));
+    try std.testing.expectEqual(VIRTIO_BLK_T_IN, disk.last_type);
+    try std.testing.expectEqual(VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, disk.last_flags);
+}
+
+test "virtio_blk: a read-only device has no write" {
+    var disk = FakeDisk{ .features = F_RO };
+    var v = bindTransport(.{ .mmio = .{ .regs = disk.mmio() } }, .{ .now_us = fakeNow });
+    disk.v = &v;
+    try std.testing.expect(v.start());
+    try std.testing.expect(!v.block().writable());
+    const buf: [512]u8 = @splat(0);
+    try std.testing.expect(!v.write(0, 1, &buf));
+    try std.testing.expectEqual(@as(usize, 0), disk.notifies);
 }
