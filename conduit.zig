@@ -12,7 +12,7 @@
 //! See docs/superpowers/specs/2026-06-09-conduit-hal-design.md for the design.
 
 /// Register constants generated from the SF32LB52 SVD pinned by this package.
-pub const sf32lb52 = @import("sf32lb52_regs");
+pub const sf32lb52 = if (config.have_sf32lb52) @import("sf32lb52_regs") else struct {};
 
 pub const config = @import("conduit/config.zig");
 
@@ -109,26 +109,26 @@ pub const driver = struct {
     pub const albion_ed25519_sign = @import("conduit/driver/albion_ed25519_sign.zig");
     pub const albion_rotkdf = @import("conduit/driver/albion_rotkdf.zig");
     pub const harbor_trng = @import("conduit/driver/harbor_trng.zig");
-    pub const sf32lb52_audio = @import("conduit/driver/sf32lb52_audio.zig");
-    pub const sf32lb52_dmac = @import("conduit/driver/sf32lb52_dmac.zig");
-    pub const sf32lb52_efuse = @import("conduit/driver/sf32lb52_efuse.zig");
-    pub const sf32lb52_gpio = @import("conduit/driver/sf32lb52_gpio.zig");
-    pub const sf32lb52_i2c = @import("conduit/driver/sf32lb52_i2c.zig");
-    pub const sf32lb52_lcdc = @import("conduit/driver/sf32lb52_lcdc.zig");
-    pub const sf32lb52_mpi = @import("conduit/driver/sf32lb52_mpi.zig");
-    pub const sf32lb52_pdm = @import("conduit/driver/sf32lb52_pdm.zig");
-    pub const sf32lb52_pmuc = @import("conduit/driver/sf32lb52_pmuc.zig");
-    pub const sf32lb52_rtc = @import("conduit/driver/sf32lb52_rtc.zig");
-    pub const sf32lb52_hpsys_rcc = @import("conduit/driver/sf32lb52_hpsys_rcc.zig");
-    pub const sf32lb52_hpsys_cfg = @import("conduit/driver/sf32lb52_hpsys_cfg.zig");
-    pub const sf32lb52_hpsys_aon = @import("conduit/driver/sf32lb52_hpsys_aon.zig");
-    pub const sf32lb52_pinmux = @import("conduit/driver/sf32lb52_pinmux.zig");
-    pub const sf32lb52_spi = @import("conduit/driver/sf32lb52_spi.zig");
-    pub const sf32lb52_trng = @import("conduit/driver/sf32lb52_trng.zig");
-    pub const sf32lb52_tsen = @import("conduit/driver/sf32lb52_tsen.zig");
-    pub const sf32lb52_timer = @import("conduit/driver/sf32lb52_timer.zig");
-    pub const sf32lb52_usart = @import("conduit/driver/sf32lb52_usart.zig");
-    pub const sf32lb52_wdt = @import("conduit/driver/sf32lb52_wdt.zig");
+    pub const sf32lb52_audio = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_audio.zig") else struct {};
+    pub const sf32lb52_dmac = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_dmac.zig") else struct {};
+    pub const sf32lb52_efuse = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_efuse.zig") else struct {};
+    pub const sf32lb52_gpio = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_gpio.zig") else struct {};
+    pub const sf32lb52_i2c = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_i2c.zig") else struct {};
+    pub const sf32lb52_lcdc = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_lcdc.zig") else struct {};
+    pub const sf32lb52_mpi = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_mpi.zig") else struct {};
+    pub const sf32lb52_pdm = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_pdm.zig") else struct {};
+    pub const sf32lb52_pmuc = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_pmuc.zig") else struct {};
+    pub const sf32lb52_rtc = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_rtc.zig") else struct {};
+    pub const sf32lb52_hpsys_rcc = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_hpsys_rcc.zig") else struct {};
+    pub const sf32lb52_hpsys_cfg = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_hpsys_cfg.zig") else struct {};
+    pub const sf32lb52_hpsys_aon = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_hpsys_aon.zig") else struct {};
+    pub const sf32lb52_pinmux = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_pinmux.zig") else struct {};
+    pub const sf32lb52_spi = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_spi.zig") else struct {};
+    pub const sf32lb52_trng = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_trng.zig") else struct {};
+    pub const sf32lb52_tsen = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_tsen.zig") else struct {};
+    pub const sf32lb52_timer = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_timer.zig") else struct {};
+    pub const sf32lb52_usart = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_usart.zig") else struct {};
+    pub const sf32lb52_wdt = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_wdt.zig") else struct {};
 };
 
 /// A matcher table covering every shipped driver. A consumer can pass this
