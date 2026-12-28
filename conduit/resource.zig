@@ -27,6 +27,8 @@ pub const Resource = union(enum) {
     /// (`harbor,dma;`) or an ACPI _DSD property set true. Its presence is the
     /// whole signal, so it carries only the property name.
     flag: []const u8,
+    /// A named number that the node declares.
+    number: Number,
 
     /// An MMIO window, already translated from bus to CPU address space (via DT
     /// `ranges` or ACPI `_CRS`).
@@ -37,6 +39,7 @@ pub const Resource = union(enum) {
     pub const Gpio = struct { controller: Ref = .none, pin: u32, flags: u32 = 0 };
     /// x86 port-IO / ACPI SystemIO.
     pub const PortIo = struct { port: u16, size: u16 };
+    pub const Number = struct { name: []const u8, value: u32 };
 };
 
 /// A fixed-capacity, allocator-free list of resources attached to one device
@@ -78,6 +81,15 @@ pub const List = struct {
                 if (i == n) return m;
                 i += 1;
             },
+            else => {},
+        };
+        return null;
+    }
+
+    /// The value of the named number, if the node declared it.
+    pub fn number(self: *const List, name: []const u8) ?u32 {
+        for (self.slice()) |r| switch (r) {
+            .number => |n| if (std.mem.eql(u8, n.name, name)) return n.value,
             else => {},
         };
         return null;

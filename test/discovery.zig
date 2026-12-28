@@ -88,3 +88,26 @@ test "comptime: Builder bakes the architectural timebase into a constant" {
     };
     try std.testing.expectEqual(@as(?u64, 10_000_000), baked);
 }
+
+test "runtime: the channel count of a mailbox lowers to a number" {
+    const gpa = std.testing.allocator;
+    var builder = dtree.Builder.init(gpa);
+    defer builder.deinit();
+    try builder.beginNode("");
+    try builder.beginNode("mailbox");
+    try builder.propString("compatible", "lilithsemi,albion-mailbox");
+    try builder.propU32("lilithsemi,channels", 3);
+    try builder.propU32("lilithsemi,other", 9);
+    try builder.endNode();
+    try builder.endNode();
+    const built = try builder.finish();
+    defer gpa.free(built);
+
+    var reader = try dtree.Reader.initBuffer(built);
+    var be = dt.DtBackend.init(&reader);
+    const asp_mailbox = @import("conduit").driver.asp_mailbox;
+    const reg = discover.Registry.init(be.any(), &.{asp_mailbox.matcher});
+    const mailbox = (try reg.find(.mailbox)) orelse return error.NoMailbox;
+    try std.testing.expectEqual(@as(?u32, 3), asp_mailbox.channelCount(&mailbox.resources));
+    try std.testing.expectEqual(@as(?u32, null), mailbox.resources.number("lilithsemi,other"));
+}

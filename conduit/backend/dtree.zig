@@ -158,6 +158,8 @@ pub const DtBackend = struct {
                 raw_interrupts = p.value;
             } else if (std.mem.eql(u8, p.name, "interrupts-extended")) {
                 raw_extended = p.value;
+            } else if (std.mem.eql(u8, p.name, "lilithsemi,channels")) {
+                if (beCell(p.value)) |value| try out.append(.{ .number = .{ .name = p.name, .value = value } });
             } else if (p.value.len == 0) {
                 // An empty-valued property is a DT boolean (e.g. `harbor,dma;`).
                 // Lower it as a named capability flag a consumer can test. The
