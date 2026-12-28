@@ -76,8 +76,7 @@ pub const device = struct {
 
 /// Shipped driver implementations. Each exports `bind(Mmio, ...)`, and the
 /// DT/ACPI-discoverable ones also export a `matcher`. Statically-mapped devices
-/// (bound directly over an `Mmio`, e.g. the Albion secure-element blocks) have
-/// no matcher.
+/// (bound directly over an `Mmio`) have no matcher.
 pub const driver = struct {
     pub const ns16550a = @import("conduit/driver/ns16550a.zig");
     pub const pl011 = @import("conduit/driver/pl011.zig");
@@ -97,18 +96,6 @@ pub const driver = struct {
     pub const virtio_transport = @import("conduit/driver/virtio_transport.zig");
     pub const goldfish_rtc = @import("conduit/driver/goldfish_rtc.zig");
     pub const pl031 = @import("conduit/driver/pl031.zig");
-    pub const albion_ftpm = @import("conduit/driver/albion_ftpm.zig");
-    pub const albion_pcr = @import("conduit/driver/albion_pcr.zig");
-    pub const albion_ed25519 = @import("conduit/driver/albion_ed25519.zig");
-    pub const albion_integrity = @import("conduit/driver/albion_integrity.zig");
-    pub const albion_gpc = @import("conduit/driver/albion_gpc.zig");
-    pub const albion_rmm = @import("conduit/driver/albion_rmm.zig");
-    pub const albion_measure = @import("conduit/driver/albion_measure.zig");
-    pub const albion_sealver = @import("conduit/driver/albion_sealver.zig");
-    pub const albion_covi = @import("conduit/driver/albion_covi.zig");
-    pub const albion_covi_inject = @import("conduit/driver/albion_covi_inject.zig");
-    pub const albion_ed25519_sign = @import("conduit/driver/albion_ed25519_sign.zig");
-    pub const albion_rotkdf = @import("conduit/driver/albion_rotkdf.zig");
     pub const harbor_trng = @import("conduit/driver/harbor_trng.zig");
     pub const sf32lb52_audio = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_audio.zig") else struct {};
     pub const sf32lb52_dmac = if (config.have_sf32lb52) @import("conduit/driver/sf32lb52_dmac.zig") else struct {};
@@ -167,18 +154,15 @@ test {
         device.Watchdog, device.Entropy, device.Temperature, device.Pwm,
     }) |d| _ = d;
     inline for (.{
-        driver.ns16550a,           driver.pl011,              driver.harbor_gpio,         driver.harbor_i2c,
-        driver.harbor_spi,         driver.plic,               driver.clint,               driver.gicv2,
-        driver.gicv3,              driver.harbor_sdio,        driver.sd_spi,              driver.virtio_blk,
-        driver.virtio_gpu,         driver.goldfish_rtc,       driver.pl031,               driver.albion_ftpm,
-        driver.albion_pcr,         driver.harbor_trng,        driver.albion_ed25519,      driver.albion_integrity,
-        driver.albion_gpc,         driver.albion_rmm,         driver.albion_measure,      driver.albion_sealver,
-        driver.albion_covi,        driver.albion_covi_inject, driver.albion_ed25519_sign, driver.albion_rotkdf,
-        driver.sf32lb52_audio,     driver.sf32lb52_dmac,      driver.sf32lb52_efuse,      driver.sf32lb52_gpio,
-        driver.sf32lb52_i2c,       driver.sf32lb52_lcdc,      driver.sf32lb52_mpi,        driver.sf32lb52_hpsys_rcc,
-        driver.sf32lb52_hpsys_cfg, driver.sf32lb52_hpsys_aon, driver.sf32lb52_pdm,        driver.sf32lb52_pmuc,
-        driver.sf32lb52_rtc,       driver.sf32lb52_pinmux,    driver.sf32lb52_spi,        driver.sf32lb52_trng,
-        driver.sf32lb52_tsen,      driver.sf32lb52_timer,     driver.sf32lb52_usart,      driver.sf32lb52_wdt,
+        driver.ns16550a,           driver.pl011,              driver.harbor_gpio,    driver.harbor_i2c,
+        driver.harbor_spi,         driver.plic,               driver.clint,          driver.gicv2,
+        driver.gicv3,              driver.harbor_sdio,        driver.sd_spi,         driver.virtio_blk,
+        driver.virtio_gpu,         driver.goldfish_rtc,       driver.pl031,          driver.harbor_trng,
+        driver.sf32lb52_audio,     driver.sf32lb52_dmac,      driver.sf32lb52_efuse, driver.sf32lb52_gpio,
+        driver.sf32lb52_i2c,       driver.sf32lb52_lcdc,      driver.sf32lb52_mpi,   driver.sf32lb52_hpsys_rcc,
+        driver.sf32lb52_hpsys_cfg, driver.sf32lb52_hpsys_aon, driver.sf32lb52_pdm,   driver.sf32lb52_pmuc,
+        driver.sf32lb52_rtc,       driver.sf32lb52_pinmux,    driver.sf32lb52_spi,   driver.sf32lb52_trng,
+        driver.sf32lb52_tsen,      driver.sf32lb52_timer,     driver.sf32lb52_usart, driver.sf32lb52_wdt,
         driver.harbor_eth,         driver.virtio_transport,   driver.asp_mailbox,
     }) |d| _ = d;
     if (config.have_dtree) _ = backend.dtree;
