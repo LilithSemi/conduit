@@ -36,7 +36,7 @@ pub inline fn write(self: Mmio, comptime T: type, off: usize, v: T) void {
 /// M-mode path.
 pub fn direct(base: u64) Mmio {
     return .{
-        .ctx = @ptrFromInt(base),
+        .ctx = @ptrFromInt(@as(usize, @intCast(base))),
         .base = base,
         .read_fn = directRead,
         .write_fn = directWrite,
