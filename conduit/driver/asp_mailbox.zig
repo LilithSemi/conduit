@@ -59,8 +59,19 @@ const clear_polls = 10_000;
 pub const protocol = struct {
     pub const version: u8 = 1;
     pub const header_len = 8;
+    /// The manifest of a firmware image. It is opaque to the driver.
+    pub const manifest_len = 1732;
+    /// The most bytes in one `load_data` request.
+    pub const max_load_part = 4096 - header_len - 4;
 
-    pub const Command = enum(u16) { hello = 0, identity = 1, _ };
+    pub const Command = enum(u16) {
+        hello = 0,
+        identity = 1,
+        load_start = 2,
+        load_data = 3,
+        load_run = 4,
+        _,
+    };
 
     pub const Status = enum(u32) {
         ok = 0,
@@ -69,6 +80,12 @@ pub const protocol = struct {
         refused = 3,
         bad_length = 4,
         bad_header = 5,
+        wrong_state = 6,
+        bad_image = 7,
+        bad_key = 8,
+        bad_signature = 9,
+        old_version = 10,
+        bad_hash = 11,
         _,
     };
 
@@ -94,6 +111,24 @@ pub const protocol = struct {
                 .command = @fromBackingInt(std.mem.readInt(u16, bytes[2..4], .little)),
                 .status = @fromBackingInt(std.mem.readInt(u32, bytes[4..8], .little)),
             };
+        }
+    };
+
+    /// The data of a `load_data` request. `offset` is the number of bytes sent
+    /// before this part. A part is a multiple of 4 bytes and not empty.
+    pub const LoadData = struct {
+        offset: u32,
+        bytes: []const u8,
+
+        pub fn encode(self: LoadData, out: []u8) []u8 {
+            std.mem.writeInt(u32, out[0..4], self.offset, .little);
+            @memcpy(out[4..][0..self.bytes.len], self.bytes);
+            return out[0 .. 4 + self.bytes.len];
+        }
+
+        pub fn decode(data: []const u8) ?LoadData {
+            if (data.len <= 4 or data.len - 4 > max_load_part or data.len % 4 != 0) return null;
+            return .{ .offset = std.mem.readInt(u32, data[0..4], .little), .bytes = data[4..] };
         }
     };
 
@@ -248,6 +283,24 @@ pub const Limit = union(enum) {
 
 pub const SendError = error{ BadLength, Closed, Restarted, Clearing, Busy, BadWrite };
 
+/// Why a request did not succeed.
+pub const Failure = union(enum) {
+    /// The ASP answered with a status that is not `ok`.
+    status: protocol.Status,
+    /// Call `acknowledge` before the next request.
+    restarted,
+    closed,
+    timeout,
+    send: SendError,
+    /// The reply is not an answer to the request.
+    bad_reply,
+    /// The length of the image does not fit its manifest.
+    bad_image,
+};
+
+/// Who serves the channel.
+pub const Peer = union(enum) { rom, firmware, failed: Failure };
+
 /// The host side of a channel.
 pub const Host = struct {
     channel: Channel,
@@ -338,6 +391,81 @@ pub const Host = struct {
         self.channel.set(reg.interrupt, @intFromBool(enable));
     }
 
+    /// Loads a firmware image through the boot ROM: the manifest, then the
+    /// data. `limit` applies to each request. Null means that the ROM started
+    /// the firmware.
+    pub fn loadImage(self: *Host, buf: *[buffer_len]u8, image: []const u8, limit: Limit) ?Failure {
+        const manifest_len = protocol.manifest_len;
+        if (image.len < manifest_len) return .bad_image;
+        const size = std.mem.readInt(u32, image[8..12], .little);
+        const data = image[manifest_len..];
+        if (size != data.len or size % 4 != 0) return .bad_image;
+
+        const body = buf[protocol.header_len..];
+        @memcpy(body[0..manifest_len], image[0..manifest_len]);
+        switch (self.exchange(buf, .load_start, manifest_len, limit)) {
+            .failed => |failure| return failure,
+            .data => {},
+        }
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const n = @min(data.len - offset, protocol.max_load_part);
+            const part = protocol.LoadData{ .offset = @intCast(offset), .bytes = data[offset..][0..n] };
+            switch (self.exchange(buf, .load_data, part.encode(body).len, limit)) {
+                .failed => |failure| return failure,
+                .data => {},
+            }
+            offset += n;
+        }
+        return switch (self.exchange(buf, .load_run, 0, limit)) {
+            .failed => |failure| failure,
+            .data => null,
+        };
+    }
+
+    /// Only the boot ROM lists `load_start` in its hello reply.
+    pub fn peer(self: *Host, buf: *[buffer_len]u8, limit: Limit) Peer {
+        const data = switch (self.exchange(buf, .hello, 0, limit)) {
+            .failed => |failure| return .{ .failed = failure },
+            .data => |data| data,
+        };
+        const list = protocol.Hello.decode(data) orelse return .{ .failed = .bad_reply };
+        var i: usize = 0;
+        while (list.command(i)) |command| : (i += 1) {
+            if (command == .load_start) return .rom;
+        }
+        return .firmware;
+    }
+
+    const Exchange = union(enum) { data: []const u8, failed: Failure };
+
+    // Sends the `len` bytes of data that are in `buf` after the header, and
+    // gives the data of the reply.
+    fn exchange(self: *Host, buf: *[buffer_len]u8, command: protocol.Command, len: usize, limit: Limit) Exchange {
+        (protocol.Header{ .command = command }).encode(buf);
+        self.send(buf[0 .. protocol.header_len + len]) catch |err| return .{ .failed = switch (err) {
+            error.Restarted => .restarted,
+            error.Closed => .closed,
+            else => .{ .send = err },
+        } };
+        switch (self.wait(limit)) {
+            .reply => {},
+            .pending => return .{ .failed = .timeout },
+            .restarted => return .{ .failed = .restarted },
+            .closed => return .{ .failed = .closed },
+            .bad_length => return .{ .failed = .{ .send = error.BadLength } },
+        }
+        const reply = self.read(buf) catch |err| return .{ .failed = switch (err) {
+            error.Lost => .restarted,
+            else => .bad_reply,
+        } };
+        self.acknowledge();
+        const header = protocol.Header.decode(reply) orelse return .{ .failed = .bad_reply };
+        if (header.status != .ok) return .{ .failed = .{ .status = header.status } };
+        if (header.version != protocol.version or header.command != command) return .{ .failed = .bad_reply };
+        return .{ .data = reply[protocol.header_len..] };
+    }
+
     fn report(self: *Host, comptime T: type, bit: u32, value: T) T {
         self.reported |= bit;
         return value;
@@ -360,9 +488,10 @@ const Fake = struct {
     buffer: [buffer_len]u8 = @splat(0),
     length_reads: usize = 0,
     buffer_reads: usize = 0,
+    server: ?*Rom = null,
 
     fn reset(self: *Fake) void {
-        self.* = .{ .clearing = 3 };
+        self.* = .{ .clearing = 3, .server = self.server };
     }
 
     fn status(self: *Fake) u32 {
@@ -439,6 +568,7 @@ const Fake = struct {
                         self.reply_waits = false;
                         self.bad_length = false;
                         self.bad_write = false;
+                        if (self.server) |server| server.serve(self);
                     } else self.bad_length = true;
                 }
             },
@@ -627,4 +757,154 @@ test "asp_mailbox sends over an old reply that nobody acknowledged" {
     try asp.reply(&hello);
     try host.send(&hello);
     try std.testing.expectEqual(Outcome.pending, host.poll());
+}
+
+// Plays the boot ROM: it answers each request as soon as the host sends it.
+const Rom = struct {
+    lists_load: bool = true,
+    requests: u32 = 0,
+    /// The request, counted from 0, that gets `status`.
+    fail_at: ?u32 = null,
+    status: protocol.Status = .bad_hash,
+    /// The request at which the ASP restarts.
+    restart_at: ?u32 = null,
+    received: [16384]u8 = undefined,
+    received_len: usize = 0,
+    ran: bool = false,
+
+    fn serve(self: *Rom, fake: *Fake) void {
+        const index = self.requests;
+        self.requests += 1;
+        if (self.restart_at == index) return fake.reset();
+
+        const asp = Asp.bind(fake.aspPort(), 0).?;
+        var buf: [buffer_len]u8 = undefined;
+        const request = (asp.take(&buf) catch unreachable).?;
+        const header = protocol.Header.decode(request).?;
+        const data = request[protocol.header_len..];
+
+        var reply: [32]u8 = undefined;
+        var len: usize = protocol.header_len;
+        var status: protocol.Status = .ok;
+        switch (header.command) {
+            .hello => {
+                const commands: []const protocol.Command = if (self.lists_load) &.{ .hello, .load_start } else &.{ .hello, .identity };
+                len += protocol.Hello.encode(reply[protocol.header_len..], commands).len;
+            },
+            .load_start => if (data.len != protocol.manifest_len) {
+                status = .bad_length;
+            } else {
+                self.received_len = 0;
+            },
+            .load_data => if (protocol.LoadData.decode(data)) |part| {
+                if (part.offset != self.received_len) status = .wrong_state else {
+                    @memcpy(self.received[self.received_len..][0..part.bytes.len], part.bytes);
+                    self.received_len += part.bytes.len;
+                }
+            } else {
+                status = .bad_length;
+            },
+            .load_run => self.ran = true,
+            else => status = .unknown_command,
+        }
+        if (self.fail_at == index) status = self.status;
+        (protocol.Header{ .command = header.command, .status = status }).encode(&reply);
+        asp.reply(reply[0..len]) catch unreachable;
+    }
+};
+
+const test_data_len = 10000;
+
+fn testImage(out: *[protocol.manifest_len + test_data_len]u8) void {
+    for (out, 0..) |*b, i| b.* = @truncate(i *% 13);
+    std.mem.writeInt(u32, out[8..12], test_data_len, .little);
+}
+
+test "asp_mailbox loads an image in parts" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var image: [protocol.manifest_len + test_data_len]u8 = undefined;
+    testImage(&image);
+    var buf: [buffer_len]u8 = undefined;
+
+    try std.testing.expectEqual(@as(?Failure, null), host.loadImage(&buf, &image, .{ .polls = 4 }));
+    // Start, three parts and run.
+    try std.testing.expectEqual(@as(u32, 5), rom.requests);
+    try std.testing.expectEqualSlices(u8, image[protocol.manifest_len..], rom.received[0..rom.received_len]);
+    try std.testing.expect(rom.ran);
+}
+
+test "asp_mailbox stops a load at a bad status" {
+    var rom = Rom{ .fail_at = 2 };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var image: [protocol.manifest_len + test_data_len]u8 = undefined;
+    testImage(&image);
+    var buf: [buffer_len]u8 = undefined;
+
+    try std.testing.expectEqual(Failure{ .status = .bad_hash }, host.loadImage(&buf, &image, .{ .polls = 4 }).?);
+    try std.testing.expectEqual(@as(u32, 3), rom.requests);
+    // The next load starts again from the manifest.
+    rom = .{};
+    try std.testing.expectEqual(@as(?Failure, null), host.loadImage(&buf, &image, .{ .polls = 4 }));
+}
+
+test "asp_mailbox reports a restart, a close and a timeout in a load" {
+    var rom = Rom{ .restart_at = 2 };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var image: [protocol.manifest_len + test_data_len]u8 = undefined;
+    testImage(&image);
+    var buf: [buffer_len]u8 = undefined;
+
+    try std.testing.expectEqual(Failure.restarted, host.loadImage(&buf, &image, .{ .polls = 4 }).?);
+    try std.testing.expectEqual(@as(u32, 3), rom.requests);
+    host.acknowledge();
+
+    fake.server = null;
+    try std.testing.expectEqual(Failure.timeout, host.loadImage(&buf, &image, .{ .polls = 4 }).?);
+    // The ASP still owns the buffer.
+    try std.testing.expectEqual(Failure{ .send = error.Busy }, host.loadImage(&buf, &image, .{ .polls = 4 }).?);
+    Asp.bind(fake.aspPort(), 0).?.close();
+    try std.testing.expectEqual(Failure.closed, host.loadImage(&buf, &image, .{ .polls = 4 }).?);
+}
+
+test "asp_mailbox sends nothing of an image with a wrong length" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var image: [protocol.manifest_len + test_data_len]u8 = undefined;
+    testImage(&image);
+    var buf: [buffer_len]u8 = undefined;
+
+    for ([_][]const u8{ image[0..11], image[0 .. protocol.manifest_len - 1], image[0 .. image.len - 4] }) |short|
+        try std.testing.expectEqual(Failure.bad_image, host.loadImage(&buf, short, .{ .polls = 4 }).?);
+    std.mem.writeInt(u32, image[8..12], test_data_len - 2, .little);
+    try std.testing.expectEqual(Failure.bad_image, host.loadImage(&buf, image[0 .. image.len - 2], .{ .polls = 4 }).?);
+    try std.testing.expectEqual(@as(u32, 0), rom.requests);
+}
+
+test "asp_mailbox tells the ROM from the firmware" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    try std.testing.expectEqual(Peer.rom, host.peer(&buf, .{ .polls = 4 }));
+    rom.lists_load = false;
+    try std.testing.expectEqual(Peer.firmware, host.peer(&buf, .{ .polls = 4 }));
+    fake.server = null;
+    try std.testing.expectEqual(Peer{ .failed = .timeout }, host.peer(&buf, .{ .polls = 4 }));
+}
+
+test "asp_mailbox protocol keeps the layout of a load part" {
+    var out: [16]u8 = undefined;
+    const part = protocol.LoadData{ .offset = 0x01020304, .bytes = &.{ 9, 8, 7, 6 } };
+    try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 9, 8, 7, 6 }, part.encode(&out));
+    try std.testing.expectEqualDeep(part, protocol.LoadData.decode(out[0..8]).?);
+    try std.testing.expectEqual(@as(?protocol.LoadData, null), protocol.LoadData.decode(out[0..4]));
+    try std.testing.expectEqual(@as(?protocol.LoadData, null), protocol.LoadData.decode(out[0..7]));
+    var long: [4 + protocol.max_load_part + 4]u8 = @splat(0);
+    try std.testing.expectEqual(@as(?protocol.LoadData, null), protocol.LoadData.decode(&long));
+    try std.testing.expect(protocol.LoadData.decode(long[0 .. long.len - 4]) != null);
 }
