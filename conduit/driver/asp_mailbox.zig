@@ -70,6 +70,7 @@ pub const protocol = struct {
         load_start = 2,
         load_data = 3,
         load_run = 4,
+        check_start = 5,
         _,
     };
 
@@ -129,6 +130,25 @@ pub const protocol = struct {
         pub fn decode(data: []const u8) ?LoadData {
             if (data.len <= 4 or data.len - 4 > max_load_part or data.len % 4 != 0) return null;
             return .{ .offset = std.mem.readInt(u32, data[0..4], .little), .bytes = data[4..] };
+        }
+    };
+
+    /// The data of a `check_start` request. The address is physical and a
+    /// multiple of 4.
+    pub const CheckStart = struct {
+        manifest_address: u32,
+
+        pub const len = 8;
+
+        pub fn encode(self: CheckStart, out: []u8) []u8 {
+            std.mem.writeInt(u32, out[0..4], self.manifest_address, .little);
+            std.mem.writeInt(u32, out[4..8], 0, .little);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?CheckStart {
+            if (data.len != len or std.mem.readInt(u32, data[4..8], .little) != 0) return null;
+            return .{ .manifest_address = std.mem.readInt(u32, data[0..4], .little) };
         }
     };
 
@@ -418,6 +438,18 @@ pub const Host = struct {
             offset += n;
         }
         return switch (self.exchange(buf, .load_run, 0, limit)) {
+            .failed => |failure| failure,
+            .data => null,
+        };
+    }
+
+    /// Asks the ASP firmware to check the main firmware in DRAM. The image must
+    /// be in DRAM before the call, not only in a cache. Null means that the
+    /// check starts: the ASP then resets the harts, so wait for that reset.
+    pub fn startCheck(self: *Host, buf: *[buffer_len]u8, manifest_address: u32, limit: Limit) ?Failure {
+        const data = protocol.CheckStart{ .manifest_address = manifest_address };
+        const len = data.encode(buf[protocol.header_len..]).len;
+        return switch (self.exchange(buf, .check_start, len, limit)) {
             .failed => |failure| failure,
             .data => null,
         };
@@ -759,7 +791,7 @@ test "asp_mailbox sends over an old reply that nobody acknowledged" {
     try std.testing.expectEqual(Outcome.pending, host.poll());
 }
 
-// Plays the boot ROM: it answers each request as soon as the host sends it.
+// Plays the ASP: it answers each request as soon as the host sends it.
 const Rom = struct {
     lists_load: bool = true,
     requests: u32 = 0,
@@ -771,6 +803,7 @@ const Rom = struct {
     received: [16384]u8 = undefined,
     received_len: usize = 0,
     ran: bool = false,
+    checked: ?u32 = null,
 
     fn serve(self: *Rom, fake: *Fake) void {
         const index = self.requests;
@@ -805,6 +838,11 @@ const Rom = struct {
                 status = .bad_length;
             },
             .load_run => self.ran = true,
+            .check_start => if (protocol.CheckStart.decode(data)) |check| {
+                self.checked = check.manifest_address;
+            } else {
+                status = .bad_length;
+            },
             else => status = .unknown_command,
         }
         if (self.fail_at == index) status = self.status;
@@ -907,4 +945,43 @@ test "asp_mailbox protocol keeps the layout of a load part" {
     var long: [4 + protocol.max_load_part + 4]u8 = @splat(0);
     try std.testing.expectEqual(@as(?protocol.LoadData, null), protocol.LoadData.decode(&long));
     try std.testing.expect(protocol.LoadData.decode(long[0 .. long.len - 4]) != null);
+}
+
+test "asp_mailbox protocol keeps the layout of a check start" {
+    var out: [12]u8 = @splat(0xaa);
+    const check = protocol.CheckStart{ .manifest_address = 0x01020304 };
+    try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 0, 0, 0, 0 }, check.encode(&out));
+    try std.testing.expectEqualDeep(check, protocol.CheckStart.decode(out[0..8]).?);
+    try std.testing.expectEqual(@as(?protocol.CheckStart, null), protocol.CheckStart.decode(out[0..7]));
+    try std.testing.expectEqual(@as(?protocol.CheckStart, null), protocol.CheckStart.decode(&out));
+    out[7] = 1;
+    try std.testing.expectEqual(@as(?protocol.CheckStart, null), protocol.CheckStart.decode(out[0..8]));
+}
+
+test "asp_mailbox asks for the check of the main firmware" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+
+    try std.testing.expectEqual(@as(?Failure, null), host.startCheck(&buf, 0x8000_1000, .{ .polls = 4 }));
+    try std.testing.expectEqual(@as(u32, 1), rom.requests);
+    try std.testing.expectEqual(@as(?u32, 0x8000_1000), rom.checked);
+}
+
+test "asp_mailbox reports why a check did not start" {
+    var rom = Rom{ .fail_at = 0, .status = .wrong_state };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    try std.testing.expectEqual(Failure{ .status = .wrong_state }, host.startCheck(&buf, 0x8000_0000, .{ .polls = 4 }).?);
+
+    rom = .{ .restart_at = 0 };
+    try std.testing.expectEqual(Failure.restarted, host.startCheck(&buf, 0x8000_0000, .{ .polls = 4 }).?);
+    host.acknowledge();
+
+    fake.server = null;
+    try std.testing.expectEqual(Failure.timeout, host.startCheck(&buf, 0x8000_0000, .{ .polls = 4 }).?);
+    Asp.bind(fake.aspPort(), 0).?.close();
+    try std.testing.expectEqual(Failure.closed, host.startCheck(&buf, 0x8000_0000, .{ .polls = 4 }).?);
 }
