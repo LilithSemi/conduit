@@ -71,6 +71,9 @@ pub const protocol = struct {
         load_data = 3,
         load_run = 4,
         check_start = 5,
+        provision = 6,
+        raise_floor = 7,
+        close = 8,
         _,
     };
 
@@ -87,6 +90,8 @@ pub const protocol = struct {
         bad_signature = 9,
         old_version = 10,
         bad_hash = 11,
+        no_entropy = 12,
+        bad_fuse = 13,
         _,
     };
 
@@ -149,6 +154,90 @@ pub const protocol = struct {
         pub fn decode(data: []const u8) ?CheckStart {
             if (data.len != len or std.mem.readInt(u32, data[4..8], .little) != 0) return null;
             return .{ .manifest_address = std.mem.readInt(u32, data[0..4], .little) };
+        }
+    };
+
+    /// The data of a `provision` request: the SHA-256 of root key 0, then of
+    /// root key 1. Key 1 is all zeros when there is no spare.
+    pub const Provision = struct {
+        key_hashes: [2][32]u8,
+
+        pub const len = 64;
+
+        pub fn encode(self: Provision, out: []u8) []u8 {
+            @memcpy(out[0..32], &self.key_hashes[0]);
+            @memcpy(out[32..64], &self.key_hashes[1]);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?Provision {
+            if (data.len != len) return null;
+            return .{ .key_hashes = .{ data[0..32].*, data[32..64].* } };
+        }
+    };
+
+    /// The data of a `provision` reply: the hashes as read back from the fuses.
+    pub const Provisioned = struct {
+        /// The number of fuse bits where one of the three copies is wrong.
+        wrong_bits: u32,
+        key_hashes: [2][32]u8,
+
+        pub const len = 4 + Provision.len;
+
+        pub fn encode(self: Provisioned, out: []u8) []u8 {
+            std.mem.writeInt(u32, out[0..4], self.wrong_bits, .little);
+            _ = (Provision{ .key_hashes = self.key_hashes }).encode(out[4..]);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?Provisioned {
+            if (data.len != len) return null;
+            const hashes = Provision.decode(data[4..]) orelse return null;
+            return .{ .wrong_bits = std.mem.readInt(u32, data[0..4], .little), .key_hashes = hashes.key_hashes };
+        }
+    };
+
+    /// The data of a `raise_floor` reply: the lowest version that each firmware
+    /// can have from now on.
+    pub const Floors = struct {
+        enclave: u32,
+        main: u32,
+
+        pub const len = 8;
+
+        pub fn encode(self: Floors, out: []u8) []u8 {
+            std.mem.writeInt(u32, out[0..4], self.enclave, .little);
+            std.mem.writeInt(u32, out[4..8], self.main, .little);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?Floors {
+            if (data.len != len) return null;
+            return .{
+                .enclave = std.mem.readInt(u32, data[0..4], .little),
+                .main = std.mem.readInt(u32, data[4..8], .little),
+            };
+        }
+    };
+
+    /// The data of a `close` request. At least one bit is set. A closed input
+    /// stays closed for ever.
+    pub const Close = packed struct(u32) {
+        serial_input: bool = false,
+        jtag: bool = false,
+        zero: u30 = 0,
+
+        pub const len = 4;
+
+        pub fn encode(self: Close, out: []u8) []u8 {
+            std.mem.writeInt(u32, out[0..4], @bitCast(self), .little);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?Close {
+            if (data.len != len) return null;
+            const self: Close = @bitCast(std.mem.readInt(u32, data[0..4], .little));
+            return if (self.zero == 0 and (self.serial_input or self.jtag)) self else null;
         }
     };
 
@@ -318,6 +407,19 @@ pub const Failure = union(enum) {
     bad_image,
 };
 
+/// A command that burns fuses gets this many times the limit of the caller.
+pub const burn_wait_factor = 10;
+
+fn burnLimit(limit: Limit) Limit {
+    return switch (limit) {
+        .polls => |polls| .{ .polls = polls *| burn_wait_factor },
+        .time => |t| .{ .time = .{ .now_us = t.now_us, .us = t.us *| burn_wait_factor } },
+    };
+}
+
+pub const ProvisionResult = union(enum) { ok: protocol.Provisioned, failed: Failure };
+pub const FloorResult = union(enum) { ok: protocol.Floors, failed: Failure };
+
 /// Who serves the channel.
 pub const Peer = union(enum) { rom, firmware, failed: Failure };
 
@@ -455,6 +557,41 @@ pub const Host = struct {
         };
     }
 
+    /// Burns the root key hashes into a blank chip, through the boot ROM. It
+    /// works only one time, and the chip then needs a reset. After a `timeout`
+    /// or `restarted` failure, the state of the fuses is not known.
+    pub fn provision(self: *Host, buf: *[buffer_len]u8, key_hashes: [2][32]u8, limit: Limit) ProvisionResult {
+        const request = protocol.Provision{ .key_hashes = key_hashes };
+        const len = request.encode(buf[protocol.header_len..]).len;
+        return switch (self.exchange(buf, .provision, len, burnLimit(limit))) {
+            .failed => |failure| .{ .failed = failure },
+            .data => |data| if (protocol.Provisioned.decode(data)) |result|
+                .{ .ok = result }
+            else
+                .{ .failed = .bad_reply },
+        };
+    }
+
+    /// Asks the firmware to burn the version floors.
+    pub fn raiseFloor(self: *Host, buf: *[buffer_len]u8, limit: Limit) FloorResult {
+        return switch (self.exchange(buf, .raise_floor, 0, burnLimit(limit))) {
+            .failed => |failure| .{ .failed = failure },
+            .data => |data| if (protocol.Floors.decode(data)) |floors|
+                .{ .ok = floors }
+            else
+                .{ .failed = .bad_reply },
+        };
+    }
+
+    /// Closes the serial input, locks JTAG, or both, for ever.
+    pub fn closeAccess(self: *Host, buf: *[buffer_len]u8, what: protocol.Close, limit: Limit) ?Failure {
+        const len = what.encode(buf[protocol.header_len..]).len;
+        return switch (self.exchange(buf, .close, len, burnLimit(limit))) {
+            .failed => |failure| failure,
+            .data => null,
+        };
+    }
+
     /// Only the boot ROM lists `load_start` in its hello reply.
     pub fn peer(self: *Host, buf: *[buffer_len]u8, limit: Limit) Peer {
         const data = switch (self.exchange(buf, .hello, 0, limit)) {
@@ -520,6 +657,7 @@ const Fake = struct {
     buffer: [buffer_len]u8 = @splat(0),
     length_reads: usize = 0,
     buffer_reads: usize = 0,
+    status_reads: usize = 0,
     server: ?*Rom = null,
 
     fn reset(self: *Fake) void {
@@ -527,6 +665,7 @@ const Fake = struct {
     }
 
     fn status(self: *Fake) u32 {
+        self.status_reads += 1;
         var s: u32 = 0;
         for ([_]bool{ self.asp_owns, self.reply_waits, self.restarted, self.bad_length, self.bad_write, self.clearing > 0, self.closed }, 0..) |set, bit| {
             if (set) s |= @as(u32, 1) << @intCast(bit);
@@ -804,6 +943,8 @@ const Rom = struct {
     received_len: usize = 0,
     ran: bool = false,
     checked: ?u32 = null,
+    closed: ?protocol.Close = null,
+    short_reply: bool = false,
 
     fn serve(self: *Rom, fake: *Fake) void {
         const index = self.requests;
@@ -816,7 +957,7 @@ const Rom = struct {
         const header = protocol.Header.decode(request).?;
         const data = request[protocol.header_len..];
 
-        var reply: [32]u8 = undefined;
+        var reply: [128]u8 = undefined;
         var len: usize = protocol.header_len;
         var status: protocol.Status = .ok;
         switch (header.command) {
@@ -843,8 +984,21 @@ const Rom = struct {
             } else {
                 status = .bad_length;
             },
+            .provision => if (protocol.Provision.decode(data)) |keys| {
+                const result = protocol.Provisioned{ .wrong_bits = 2, .key_hashes = keys.key_hashes };
+                len += result.encode(reply[protocol.header_len..]).len;
+            } else {
+                status = .bad_length;
+            },
+            .raise_floor => len += (protocol.Floors{ .enclave = 7, .main = 9 }).encode(reply[protocol.header_len..]).len,
+            .close => if (protocol.Close.decode(data)) |close| {
+                self.closed = close;
+            } else {
+                status = .bad_header;
+            },
             else => status = .unknown_command,
         }
+        if (self.short_reply) len -= 1;
         if (self.fail_at == index) status = self.status;
         (protocol.Header{ .command = header.command, .status = status }).encode(&reply);
         asp.reply(reply[0..len]) catch unreachable;
@@ -984,4 +1138,94 @@ test "asp_mailbox reports why a check did not start" {
     try std.testing.expectEqual(Failure.timeout, host.startCheck(&buf, 0x8000_0000, .{ .polls = 4 }).?);
     Asp.bind(fake.aspPort(), 0).?.close();
     try std.testing.expectEqual(Failure.closed, host.startCheck(&buf, 0x8000_0000, .{ .polls = 4 }).?);
+}
+
+test "asp_mailbox protocol keeps the layout of the fuse commands" {
+    var out: [72]u8 = undefined;
+
+    const request = protocol.Provision{ .key_hashes = .{ @splat(0x11), @splat(0x22) } };
+    const bytes = request.encode(&out);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0x11)) ++ @as([32]u8, @splat(0x22))), bytes);
+    try std.testing.expectEqualDeep(request, protocol.Provision.decode(bytes).?);
+    try std.testing.expectEqual(@as(?protocol.Provision, null), protocol.Provision.decode(out[0..63]));
+
+    const reply = protocol.Provisioned{ .wrong_bits = 0x01020304, .key_hashes = request.key_hashes };
+    const read_back = reply.encode(&out);
+    try std.testing.expectEqual(@as(usize, 68), read_back.len);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 0x11 }, read_back[0..5]);
+    try std.testing.expectEqualDeep(reply, protocol.Provisioned.decode(read_back).?);
+    try std.testing.expectEqual(@as(?protocol.Provisioned, null), protocol.Provisioned.decode(out[0..67]));
+
+    const floors = protocol.Floors{ .enclave = 3, .main = 5 };
+    try std.testing.expectEqualSlices(u8, &.{ 3, 0, 0, 0, 5, 0, 0, 0 }, floors.encode(&out));
+    try std.testing.expectEqualDeep(floors, protocol.Floors.decode(out[0..8]).?);
+    try std.testing.expectEqual(@as(?protocol.Floors, null), protocol.Floors.decode(out[0..9]));
+
+    const both = protocol.Close{ .serial_input = true, .jtag = true };
+    try std.testing.expectEqualSlices(u8, &.{ 3, 0, 0, 0 }, both.encode(&out));
+    try std.testing.expectEqualDeep(both, protocol.Close.decode(out[0..4]).?);
+    try std.testing.expectEqualDeep(protocol.Close{ .jtag = true }, protocol.Close.decode(&.{ 2, 0, 0, 0 }).?);
+    for ([_][]const u8{ &.{ 0, 0, 0, 0 }, &.{ 4, 0, 0, 0 }, &.{ 1, 0, 0, 1 }, &.{ 1, 0, 0 } }) |bad|
+        try std.testing.expectEqual(@as(?protocol.Close, null), protocol.Close.decode(bad));
+
+    try std.testing.expectEqual(@as(u32, 12), @backingInt(protocol.Status.no_entropy));
+    try std.testing.expectEqual(@as(u32, 13), @backingInt(protocol.Status.bad_fuse));
+}
+
+test "asp_mailbox provisions, raises the floor and closes" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    const hashes = [2][32]u8{ @splat(0x33), @splat(0) };
+
+    const provisioned = host.provision(&buf, hashes, .{ .polls = 4 }).ok;
+    try std.testing.expectEqual(@as(u32, 2), provisioned.wrong_bits);
+    try std.testing.expectEqualDeep(hashes, provisioned.key_hashes);
+
+    const floors = host.raiseFloor(&buf, .{ .polls = 4 }).ok;
+    try std.testing.expectEqualDeep(protocol.Floors{ .enclave = 7, .main = 9 }, floors);
+
+    try std.testing.expectEqual(@as(?Failure, null), host.closeAccess(&buf, .{ .jtag = true }, .{ .polls = 4 }));
+    try std.testing.expectEqualDeep(@as(?protocol.Close, .{ .jtag = true }), rom.closed);
+    try std.testing.expectEqual(@as(u32, 3), rom.requests);
+}
+
+test "asp_mailbox reports why a fuse command failed" {
+    var rom = Rom{ .fail_at = 0, .status = .bad_fuse };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    const bad_fuse = Failure{ .status = .bad_fuse };
+    try std.testing.expectEqual(bad_fuse, host.provision(&buf, @splat(@splat(1)), .{ .polls = 4 }).failed);
+    rom = .{ .fail_at = 0, .status = .no_entropy };
+    try std.testing.expectEqual(Failure{ .status = .no_entropy }, host.raiseFloor(&buf, .{ .polls = 4 }).failed);
+    rom = .{ .fail_at = 0, .status = .wrong_state };
+    try std.testing.expectEqual(Failure{ .status = .wrong_state }, host.closeAccess(&buf, .{ .jtag = true }, .{ .polls = 4 }).?);
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.provision(&buf, @splat(@splat(1)), .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(Failure.bad_reply, host.raiseFloor(&buf, .{ .polls = 4 }).failed);
+}
+
+test "asp_mailbox waits longer for a command that burns fuses" {
+    var buf: [buffer_len]u8 = undefined;
+    for (0..3) |i| {
+        var fake = Fake{};
+        var host = Host.bind(fake.host(), 0).?;
+        const limit = Limit{ .time = .{ .now_us = fakeNow, .us = 1000 } };
+        fake_us = 0;
+        const failure = switch (i) {
+            0 => host.provision(&buf, @splat(@splat(1)), limit).failed,
+            1 => host.raiseFloor(&buf, limit).failed,
+            else => host.closeAccess(&buf, .{ .jtag = true }, limit).?,
+        };
+        try std.testing.expectEqual(Failure.timeout, failure);
+        try std.testing.expect(fake_us >= 1000 * burn_wait_factor);
+    }
+    // A limit in polls grows in the same way.
+    var fake = Fake{};
+    var host = Host.bind(fake.host(), 0).?;
+    fake.status_reads = 0;
+    _ = host.raiseFloor(&buf, .{ .polls = 5 });
+    try std.testing.expect(fake.status_reads >= 5 * burn_wait_factor);
 }
