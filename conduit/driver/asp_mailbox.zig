@@ -74,6 +74,8 @@ pub const protocol = struct {
         provision = 6,
         raise_floor = 7,
         close = 8,
+        jtag_challenge = 9,
+        jtag_unlock = 10,
         _,
     };
 
@@ -221,23 +223,67 @@ pub const protocol = struct {
     };
 
     /// The data of a `close` request. At least one bit is set. A closed input
-    /// stays closed for ever.
-    pub const Close = packed struct(u32) {
+    /// stays closed for ever. The password goes with the `jtag` bit and is zero
+    /// without it. With a zero password, only `jtag_unlock` opens JTAG.
+    pub const Close = struct {
         serial_input: bool = false,
         jtag: bool = false,
-        zero: u30 = 0,
+        password: [16]u8 = @splat(0),
 
-        pub const len = 4;
+        pub const len = 20;
+
+        const Bits = packed struct(u32) { serial_input: bool, jtag: bool, zero: u30 = 0 };
 
         pub fn encode(self: Close, out: []u8) []u8 {
-            std.mem.writeInt(u32, out[0..4], @bitCast(self), .little);
+            const bits = Bits{ .serial_input = self.serial_input, .jtag = self.jtag };
+            std.mem.writeInt(u32, out[0..4], @bitCast(bits), .little);
+            @memcpy(out[4..len], &self.password);
             return out[0..len];
         }
 
         pub fn decode(data: []const u8) ?Close {
             if (data.len != len) return null;
-            const self: Close = @bitCast(std.mem.readInt(u32, data[0..4], .little));
-            return if (self.zero == 0 and (self.serial_input or self.jtag)) self else null;
+            const bits: Bits = @bitCast(std.mem.readInt(u32, data[0..4], .little));
+            if (bits.zero != 0 or !(bits.serial_input or bits.jtag)) return null;
+            if (!bits.jtag and !std.mem.allEqual(u8, data[4..len], 0)) return null;
+            return .{ .serial_input = bits.serial_input, .jtag = bits.jtag, .password = data[4..len].* };
+        }
+    };
+
+    /// The data of a `jtag_challenge` reply: random bytes for one unlock try.
+    pub const JtagChallenge = struct {
+        bytes: [32]u8,
+
+        pub const len = 32;
+
+        pub fn encode(self: JtagChallenge, out: []u8) []u8 {
+            @memcpy(out[0..len], &self.bytes);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?JtagChallenge {
+            if (data.len != len) return null;
+            return .{ .bytes = data[0..len].* };
+        }
+    };
+
+    /// The data of a `jtag_unlock` request: the LMS public key, then the
+    /// signature.
+    pub const JtagUnlock = struct {
+        public_key: [48]u8,
+        signature: [1620]u8,
+
+        pub const len = 48 + 1620;
+
+        pub fn encode(self: JtagUnlock, out: []u8) []u8 {
+            @memcpy(out[0..48], &self.public_key);
+            @memcpy(out[48..len], &self.signature);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?JtagUnlock {
+            if (data.len != len) return null;
+            return .{ .public_key = data[0..48].*, .signature = data[48..len].* };
         }
     };
 
@@ -419,6 +465,7 @@ fn burnLimit(limit: Limit) Limit {
 
 pub const ProvisionResult = union(enum) { ok: protocol.Provisioned, failed: Failure };
 pub const FloorResult = union(enum) { ok: protocol.Floors, failed: Failure };
+pub const ChallengeResult = union(enum) { ok: [protocol.JtagChallenge.len]u8, failed: Failure };
 
 /// Who serves the channel.
 pub const Peer = union(enum) { rom, firmware, failed: Failure };
@@ -586,7 +633,31 @@ pub const Host = struct {
     /// Closes the serial input, locks JTAG, or both, for ever.
     pub fn closeAccess(self: *Host, buf: *[buffer_len]u8, what: protocol.Close, limit: Limit) ?Failure {
         const len = what.encode(buf[protocol.header_len..]).len;
-        return switch (self.exchange(buf, .close, len, burnLimit(limit))) {
+        const result = self.exchange(buf, .close, len, burnLimit(limit));
+        // The request has the password.
+        std.crypto.secureZero(u8, buf[protocol.header_len..][0..len]);
+        return switch (result) {
+            .failed => |failure| failure,
+            .data => null,
+        };
+    }
+
+    /// Gets the challenge for one `unlockJtag` try.
+    pub fn jtagChallenge(self: *Host, buf: *[buffer_len]u8, limit: Limit) ChallengeResult {
+        return switch (self.exchange(buf, .jtag_challenge, 0, limit)) {
+            .failed => |failure| .{ .failed = failure },
+            .data => |data| if (protocol.JtagChallenge.decode(data)) |challenge|
+                .{ .ok = challenge.bytes }
+            else
+                .{ .failed = .bad_reply },
+        };
+    }
+
+    /// Opens JTAG with the LMS public key and signature in `proof`. The ASP
+    /// checks them. A challenge permits one try, also when it fails.
+    pub fn unlockJtag(self: *Host, buf: *[buffer_len]u8, proof: *const [protocol.JtagUnlock.len]u8, limit: Limit) ?Failure {
+        @memcpy(buf[protocol.header_len..][0..proof.len], proof);
+        return switch (self.exchange(buf, .jtag_unlock, proof.len, limit)) {
             .failed => |failure| failure,
             .data => null,
         };
@@ -945,6 +1016,7 @@ const Rom = struct {
     checked: ?u32 = null,
     closed: ?protocol.Close = null,
     short_reply: bool = false,
+    proof: [1668]u8 = @splat(0),
 
     fn serve(self: *Rom, fake: *Fake) void {
         const index = self.requests;
@@ -991,6 +1063,12 @@ const Rom = struct {
                 status = .bad_length;
             },
             .raise_floor => len += (protocol.Floors{ .enclave = 7, .main = 9 }).encode(reply[protocol.header_len..]).len,
+            .jtag_challenge => len += (protocol.JtagChallenge{ .bytes = @splat(0x44) }).encode(reply[protocol.header_len..]).len,
+            .jtag_unlock => if (protocol.JtagUnlock.decode(data) != null) {
+                @memcpy(&self.proof, data);
+            } else {
+                status = .bad_length;
+            },
             .close => if (protocol.Close.decode(data)) |close| {
                 self.closed = close;
             } else {
@@ -1161,12 +1239,25 @@ test "asp_mailbox protocol keeps the layout of the fuse commands" {
     try std.testing.expectEqualDeep(floors, protocol.Floors.decode(out[0..8]).?);
     try std.testing.expectEqual(@as(?protocol.Floors, null), protocol.Floors.decode(out[0..9]));
 
-    const both = protocol.Close{ .serial_input = true, .jtag = true };
-    try std.testing.expectEqualSlices(u8, &.{ 3, 0, 0, 0 }, both.encode(&out));
-    try std.testing.expectEqualDeep(both, protocol.Close.decode(out[0..4]).?);
-    try std.testing.expectEqualDeep(protocol.Close{ .jtag = true }, protocol.Close.decode(&.{ 2, 0, 0, 0 }).?);
-    for ([_][]const u8{ &.{ 0, 0, 0, 0 }, &.{ 4, 0, 0, 0 }, &.{ 1, 0, 0, 1 }, &.{ 1, 0, 0 } }) |bad|
-        try std.testing.expectEqual(@as(?protocol.Close, null), protocol.Close.decode(bad));
+    const password: [16]u8 = "0123456789abcdef".*;
+    const both = protocol.Close{ .serial_input = true, .jtag = true, .password = password };
+    try std.testing.expectEqualSlices(u8, &(.{ 3, 0, 0, 0 } ++ password), both.encode(&out));
+    try std.testing.expectEqualDeep(both, protocol.Close.decode(out[0..20]).?);
+    try std.testing.expectEqual(@as(?protocol.Close, null), protocol.Close.decode(out[0..19]));
+    try std.testing.expectEqual(@as(?protocol.Close, null), protocol.Close.decode(out[0..21]));
+    // A zero password is good, also with the jtag bit.
+    for ([_]protocol.Close{ .{ .jtag = true }, .{ .serial_input = true } }) |good|
+        try std.testing.expectEqualDeep(good, protocol.Close.decode(good.encode(&out)).?);
+    const zeros: [16]u8 = @splat(0);
+    for ([_][20]u8{
+        .{ 0, 0, 0, 0 } ++ zeros,
+        .{ 4, 0, 0, 0 } ++ zeros,
+        .{ 1, 0, 0, 1 } ++ zeros,
+        .{ 1, 0, 0, 0 } ++ password,
+        .{ 1, 0, 0, 0 } ++ zeros[0..15].* ++ .{1},
+    }) |bad|
+        try std.testing.expectEqual(@as(?protocol.Close, null), protocol.Close.decode(&bad));
+    try std.testing.expectEqual(@as(?protocol.Close, null), protocol.Close.decode(&.{ 2, 0, 0, 0 }));
 
     try std.testing.expectEqual(@as(u32, 12), @backingInt(protocol.Status.no_entropy));
     try std.testing.expectEqual(@as(u32, 13), @backingInt(protocol.Status.bad_fuse));
@@ -1228,4 +1319,66 @@ test "asp_mailbox waits longer for a command that burns fuses" {
     fake.status_reads = 0;
     _ = host.raiseFloor(&buf, .{ .polls = 5 });
     try std.testing.expect(fake.status_reads >= 5 * burn_wait_factor);
+}
+
+test "asp_mailbox protocol keeps the layout of the JTAG commands" {
+    var out: [1669]u8 = undefined;
+
+    const challenge = protocol.JtagChallenge{ .bytes = @splat(0x44) };
+    try std.testing.expectEqualSlices(u8, &challenge.bytes, challenge.encode(&out));
+    try std.testing.expectEqualDeep(challenge, protocol.JtagChallenge.decode(out[0..32]).?);
+    try std.testing.expectEqual(@as(?protocol.JtagChallenge, null), protocol.JtagChallenge.decode(out[0..31]));
+    try std.testing.expectEqual(@as(?protocol.JtagChallenge, null), protocol.JtagChallenge.decode(out[0..33]));
+
+    const unlock = protocol.JtagUnlock{ .public_key = @splat(0x55), .signature = @splat(0x66) };
+    const bytes = unlock.encode(&out);
+    try std.testing.expectEqual(@as(usize, 1668), bytes.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x55, 0x66 }, bytes[47..49]);
+    try std.testing.expectEqualDeep(unlock, protocol.JtagUnlock.decode(bytes).?);
+    try std.testing.expectEqual(@as(?protocol.JtagUnlock, null), protocol.JtagUnlock.decode(out[0..1667]));
+    try std.testing.expectEqual(@as(?protocol.JtagUnlock, null), protocol.JtagUnlock.decode(&out));
+
+    try std.testing.expectEqual(@as(u16, 9), @backingInt(protocol.Command.jtag_challenge));
+    try std.testing.expectEqual(@as(u16, 10), @backingInt(protocol.Command.jtag_unlock));
+}
+
+test "asp_mailbox unlocks JTAG with a challenge and a proof" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+
+    const challenge = host.jtagChallenge(&buf, .{ .polls = 4 }).ok;
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0x44)), &challenge);
+
+    var proof: [1668]u8 = undefined;
+    for (&proof, 0..) |*b, i| b.* = @truncate(i *% 7);
+    try std.testing.expectEqual(@as(?Failure, null), host.unlockJtag(&buf, &proof, .{ .polls = 4 }));
+    try std.testing.expectEqualSlices(u8, &proof, &rom.proof);
+}
+
+test "asp_mailbox reports why JTAG stays locked" {
+    var rom = Rom{ .fail_at = 0, .status = .no_entropy };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    const proof: [1668]u8 = @splat(0);
+    try std.testing.expectEqual(Failure{ .status = .no_entropy }, host.jtagChallenge(&buf, .{ .polls = 4 }).failed);
+    rom = .{ .fail_at = 0, .status = .bad_signature };
+    try std.testing.expectEqual(Failure{ .status = .bad_signature }, host.unlockJtag(&buf, &proof, .{ .polls = 4 }).?);
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.jtagChallenge(&buf, .{ .polls = 4 }).failed);
+}
+
+test "asp_mailbox does not leave the password in the buffer of the caller" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = @splat(0);
+    const password: [16]u8 = "0123456789abcdef".*;
+
+    const what = protocol.Close{ .jtag = true, .password = password };
+    try std.testing.expectEqual(@as(?Failure, null), host.closeAccess(&buf, what, .{ .polls = 4 }));
+    try std.testing.expectEqualDeep(@as(?protocol.Close, what), rom.closed);
+    try std.testing.expect(std.mem.find(u8, &buf, &password) == null);
 }
