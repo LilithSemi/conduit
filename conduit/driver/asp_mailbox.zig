@@ -76,6 +76,9 @@ pub const protocol = struct {
         close = 8,
         jtag_challenge = 9,
         jtag_unlock = 10,
+        attest_key = 11,
+        attest = 12,
+        attest_rest = 13,
         _,
     };
 
@@ -287,6 +290,81 @@ pub const protocol = struct {
         }
     };
 
+    /// The data of an `attest_key` reply. The key is ML-DSA-87.
+    pub const AttestKey = struct {
+        security_version: u32,
+        public_key: *const [2592]u8,
+
+        pub const len = 4 + 2592;
+
+        pub fn encode(self: AttestKey, out: []u8) []u8 {
+            std.mem.writeInt(u32, out[0..4], self.security_version, .little);
+            @memcpy(out[4..len], self.public_key);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?AttestKey {
+            if (data.len != len) return null;
+            return .{ .security_version = std.mem.readInt(u32, data[0..4], .little), .public_key = data[4..len] };
+        }
+    };
+
+    /// The data of an `attest` request: bytes that the asker picks.
+    pub const Attest = struct {
+        bytes: [64]u8,
+
+        pub const len = 64;
+
+        pub fn encode(self: Attest, out: []u8) []u8 {
+            @memcpy(out[0..len], &self.bytes);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?Attest {
+            if (data.len != len) return null;
+            return .{ .bytes = data[0..len].* };
+        }
+    };
+
+    /// The data of an `attest` reply: the evidence, which is opaque to the
+    /// driver, and the first part of its signature.
+    pub const Attested = struct {
+        evidence: *const [224]u8,
+        signature_start: *const [3864]u8,
+
+        pub const len = 224 + 3864;
+
+        pub fn encode(self: Attested, out: []u8) []u8 {
+            @memcpy(out[0..224], self.evidence);
+            @memcpy(out[224..len], self.signature_start);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?Attested {
+            if (data.len != len) return null;
+            return .{ .evidence = data[0..224], .signature_start = data[224..len] };
+        }
+    };
+
+    /// The data of an `attest_rest` reply: the end of the signature.
+    pub const AttestRest = struct {
+        signature_end: *const [763]u8,
+
+        pub const len = 763;
+
+        pub fn encode(self: AttestRest, out: []u8) []u8 {
+            @memcpy(out[0..len], self.signature_end);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?AttestRest {
+            if (data.len != len) return null;
+            return .{ .signature_end = data[0..len] };
+        }
+    };
+
+    pub const signature_len = 3864 + AttestRest.len;
+
     /// The data of a hello reply.
     pub const Hello = struct {
         first_version: u8,
@@ -466,6 +544,7 @@ fn burnLimit(limit: Limit) Limit {
 pub const ProvisionResult = union(enum) { ok: protocol.Provisioned, failed: Failure };
 pub const FloorResult = union(enum) { ok: protocol.Floors, failed: Failure };
 pub const ChallengeResult = union(enum) { ok: [protocol.JtagChallenge.len]u8, failed: Failure };
+pub const KeyResult = union(enum) { ok: u32, failed: Failure };
 
 /// Who serves the channel.
 pub const Peer = union(enum) { rom, firmware, failed: Failure };
@@ -661,6 +740,47 @@ pub const Host = struct {
             .failed => |failure| failure,
             .data => null,
         };
+    }
+
+    /// Copies the public attestation key to `out`. The first use after a boot
+    /// also makes the key, which takes more time.
+    pub fn attestKey(self: *Host, buf: *[buffer_len]u8, out: *[2592]u8, limit: Limit) KeyResult {
+        const data = switch (self.exchange(buf, .attest_key, 0, limit)) {
+            .failed => |failure| return .{ .failed = failure },
+            .data => |data| data,
+        };
+        const key = protocol.AttestKey.decode(data) orelse return .{ .failed = .bad_reply };
+        @memcpy(out, key.public_key);
+        return .{ .ok = key.security_version };
+    }
+
+    /// Gets the evidence for `bytes` and its signature, in two requests. The
+    /// ASP signs in software and the time is random, so give a long limit: some
+    /// runs take more than 5 s at 75 MHz. After a failure, `evidence` and
+    /// `signature` are not valid.
+    pub fn attest(
+        self: *Host,
+        buf: *[buffer_len]u8,
+        bytes: *const [64]u8,
+        evidence: *[224]u8,
+        signature: *[protocol.signature_len]u8,
+        limit: Limit,
+    ) ?Failure {
+        const request = protocol.Attest{ .bytes = bytes.* };
+        const len = request.encode(buf[protocol.header_len..]).len;
+        const first = switch (self.exchange(buf, .attest, len, limit)) {
+            .failed => |failure| return failure,
+            .data => |data| protocol.Attested.decode(data) orelse return .bad_reply,
+        };
+        @memcpy(evidence, first.evidence);
+        @memcpy(signature[0..first.signature_start.len], first.signature_start);
+
+        const rest = switch (self.exchange(buf, .attest_rest, 0, limit)) {
+            .failed => |failure| return failure,
+            .data => |data| protocol.AttestRest.decode(data) orelse return .bad_reply,
+        };
+        @memcpy(signature[first.signature_start.len..], rest.signature_end);
+        return null;
     }
 
     /// Only the boot ROM lists `load_start` in its hello reply.
@@ -1001,6 +1121,12 @@ test "asp_mailbox sends over an old reply that nobody acknowledged" {
     try std.testing.expectEqual(Outcome.pending, host.poll());
 }
 
+fn testSignature() [4627]u8 {
+    var signature: [4627]u8 = undefined;
+    for (&signature, 0..) |*b, i| b.* = @truncate(i *% 11);
+    return signature;
+}
+
 // Plays the ASP: it answers each request as soon as the host sends it.
 const Rom = struct {
     lists_load: bool = true,
@@ -1029,7 +1155,7 @@ const Rom = struct {
         const header = protocol.Header.decode(request).?;
         const data = request[protocol.header_len..];
 
-        var reply: [128]u8 = undefined;
+        var reply: [buffer_len]u8 = undefined;
         var len: usize = protocol.header_len;
         var status: protocol.Status = .ok;
         switch (header.command) {
@@ -1061,6 +1187,25 @@ const Rom = struct {
                 len += result.encode(reply[protocol.header_len..]).len;
             } else {
                 status = .bad_length;
+            },
+            .attest_key => {
+                var key: [2592]u8 = undefined;
+                for (&key, 0..) |*b, i| b.* = @truncate(i *% 3);
+                len += (protocol.AttestKey{ .security_version = 6, .public_key = &key }).encode(reply[protocol.header_len..]).len;
+            },
+            // The evidence starts with the bytes of the asker.
+            .attest => if (protocol.Attest.decode(data)) |asked| {
+                var evidence: [224]u8 = @splat(0);
+                @memcpy(evidence[0..64], &asked.bytes);
+                const signature = testSignature();
+                const result = protocol.Attested{ .evidence = &evidence, .signature_start = signature[0..3864] };
+                len += result.encode(reply[protocol.header_len..]).len;
+            } else {
+                status = .bad_length;
+            },
+            .attest_rest => {
+                const signature = testSignature();
+                len += (protocol.AttestRest{ .signature_end = signature[3864..] }).encode(reply[protocol.header_len..]).len;
             },
             .raise_floor => len += (protocol.Floors{ .enclave = 7, .main = 9 }).encode(reply[protocol.header_len..]).len,
             .jtag_challenge => len += (protocol.JtagChallenge{ .bytes = @splat(0x44) }).encode(reply[protocol.header_len..]).len,
@@ -1381,4 +1526,85 @@ test "asp_mailbox does not leave the password in the buffer of the caller" {
     try std.testing.expectEqual(@as(?Failure, null), host.closeAccess(&buf, what, .{ .polls = 4 }));
     try std.testing.expectEqualDeep(@as(?protocol.Close, what), rom.closed);
     try std.testing.expect(std.mem.find(u8, &buf, &password) == null);
+}
+
+test "asp_mailbox protocol keeps the layout of the attestation commands" {
+    var out: [buffer_len]u8 = undefined;
+    const key: [2592]u8 = @splat(0x11);
+    const evidence: [224]u8 = @splat(0x22);
+    const start: [3864]u8 = @splat(0x33);
+    const end: [763]u8 = @splat(0x44);
+
+    const attest_key = protocol.AttestKey{ .security_version = 0x01020304, .public_key = &key };
+    const key_bytes = attest_key.encode(&out);
+    try std.testing.expectEqual(@as(usize, 2596), key_bytes.len);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 0x11 }, key_bytes[0..5]);
+    try std.testing.expectEqualDeep(attest_key, protocol.AttestKey.decode(key_bytes).?);
+    try std.testing.expectEqual(@as(?protocol.AttestKey, null), protocol.AttestKey.decode(out[0..2595]));
+    try std.testing.expectEqual(@as(?protocol.AttestKey, null), protocol.AttestKey.decode(out[0..2597]));
+
+    const request = protocol.Attest{ .bytes = @splat(0x55) };
+    try std.testing.expectEqualSlices(u8, &request.bytes, request.encode(&out));
+    try std.testing.expectEqualDeep(request, protocol.Attest.decode(out[0..64]).?);
+    try std.testing.expectEqual(@as(?protocol.Attest, null), protocol.Attest.decode(out[0..63]));
+    try std.testing.expectEqual(@as(?protocol.Attest, null), protocol.Attest.decode(out[0..65]));
+
+    const attested = protocol.Attested{ .evidence = &evidence, .signature_start = &start };
+    const first = attested.encode(&out);
+    try std.testing.expectEqual(@as(usize, buffer_len - protocol.header_len), first.len);
+    try std.testing.expectEqualSlices(u8, &.{ 0x22, 0x33 }, first[223..225]);
+    try std.testing.expectEqualDeep(attested, protocol.Attested.decode(first).?);
+    try std.testing.expectEqual(@as(?protocol.Attested, null), protocol.Attested.decode(out[0..4087]));
+    try std.testing.expectEqual(@as(?protocol.Attested, null), protocol.Attested.decode(out[0..4089]));
+
+    const rest = protocol.AttestRest{ .signature_end = &end };
+    try std.testing.expectEqualSlices(u8, &end, rest.encode(&out));
+    try std.testing.expectEqualDeep(rest, protocol.AttestRest.decode(out[0..763]).?);
+    try std.testing.expectEqual(@as(?protocol.AttestRest, null), protocol.AttestRest.decode(out[0..762]));
+    try std.testing.expectEqual(@as(?protocol.AttestRest, null), protocol.AttestRest.decode(out[0..764]));
+
+    try std.testing.expectEqual(@as(u16, 11), @backingInt(protocol.Command.attest_key));
+    try std.testing.expectEqual(@as(u16, 12), @backingInt(protocol.Command.attest));
+    try std.testing.expectEqual(@as(u16, 13), @backingInt(protocol.Command.attest_rest));
+}
+
+test "asp_mailbox gets the attestation key and an attestation" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+
+    var public_key: [2592]u8 = undefined;
+    try std.testing.expectEqual(@as(u32, 6), host.attestKey(&buf, &public_key, .{ .polls = 4 }).ok);
+    for (public_key, 0..) |b, i| try std.testing.expectEqual(@as(u8, @truncate(i *% 3)), b);
+
+    var evidence: [224]u8 = undefined;
+    var signature: [4627]u8 = undefined;
+    const bytes: [64]u8 = @splat(0x5a);
+    try std.testing.expectEqual(@as(?Failure, null), host.attest(&buf, &bytes, &evidence, &signature, .{ .polls = 4 }));
+    try std.testing.expectEqualSlices(u8, &bytes, evidence[0..64]);
+    for (signature, 0..) |b, i| try std.testing.expectEqual(@as(u8, @truncate(i *% 11)), b);
+    try std.testing.expectEqual(@as(u32, 3), rom.requests);
+}
+
+test "asp_mailbox fails an attestation when one of the two parts fails" {
+    var rom = Rom{ .fail_at = 0, .status = .wrong_state };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    var public_key: [2592]u8 = undefined;
+    var evidence: [224]u8 = undefined;
+    var signature: [4627]u8 = undefined;
+    const bytes: [64]u8 = @splat(1);
+    const wrong_state = Failure{ .status = .wrong_state };
+
+    try std.testing.expectEqual(wrong_state, host.attestKey(&buf, &public_key, .{ .polls = 4 }).failed);
+    rom = .{ .fail_at = 0, .status = .wrong_state };
+    try std.testing.expectEqual(wrong_state, host.attest(&buf, &bytes, &evidence, &signature, .{ .polls = 4 }).?);
+    try std.testing.expectEqual(@as(u32, 1), rom.requests);
+    rom = .{ .fail_at = 1, .status = .wrong_state };
+    try std.testing.expectEqual(wrong_state, host.attest(&buf, &bytes, &evidence, &signature, .{ .polls = 4 }).?);
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.attestKey(&buf, &public_key, .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(Failure.bad_reply, host.attest(&buf, &bytes, &evidence, &signature, .{ .polls = 4 }).?);
 }
