@@ -847,7 +847,7 @@ pub const Host = struct {
     }
 
     /// Opens a blob from `seal` and copies the message to `out`. It clears
-    /// `buf`, which has the plain message.
+    /// `buf` and the mailbox buffer, which have the plain message.
     pub fn unseal(
         self: *Host,
         buf: *[buffer_len]u8,
@@ -861,7 +861,15 @@ pub const Host = struct {
             return .{ .failed = .{ .send = error.BadLength } };
         const request = protocol.Unseal{ .label = label, .blob = blob };
         const len = request.encode(buf[protocol.header_len..]).len;
+        defer self.wipe();
         return self.transform(buf, .unseal, len, blob.len - protocol.blob_overhead, out, limit);
+    }
+
+    // Writes zeros over the mailbox buffer, if the host owns it.
+    fn wipe(self: Host) void {
+        if (self.channel.get(reg.status) & status_asp_owns != 0) return;
+        var i: usize = 0;
+        while (i < buffer_len) : (i += 4) self.channel.set(buffer_offset + i, 0);
     }
 
     // Sends a request whose reply has a known length, and copies the reply out.
@@ -1817,4 +1825,27 @@ test "asp_mailbox sends nothing when a seal or unseal does not fit" {
     try std.testing.expectEqual(Failure.buffer_too_small, host.seal(&buf, &label, "secret", out[0..85], .{ .polls = 4 }).failed);
     try std.testing.expectEqual(Failure.buffer_too_small, host.unseal(&buf, &label, long[0..90], out[0..9], .{ .polls = 4 }).failed);
     try std.testing.expectEqual(@as(u32, 0), rom.requests);
+}
+
+test "asp_mailbox leaves no unsealed message in the mailbox" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    const label: [32]u8 = @splat(1);
+    const blob: [90]u8 = @splat(2);
+    var out: [16]u8 = undefined;
+
+    _ = host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).ok;
+    try std.testing.expect(std.mem.allEqual(u8, &fake.buffer, 0));
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &fake.buffer, 0));
+
+    // The host does not write to a buffer that the ASP owns.
+    fake.server = null;
+    try std.testing.expectEqual(Failure.timeout, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
+    fake.bad_write = false;
+    try std.testing.expectEqual(Failure{ .send = error.Busy }, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
+    try std.testing.expectEqualSlices(u8, &label, fake.buffer[protocol.header_len..][0..32]);
 }
