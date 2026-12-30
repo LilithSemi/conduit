@@ -79,6 +79,8 @@ pub const protocol = struct {
         attest_key = 11,
         attest = 12,
         attest_rest = 13,
+        seal = 14,
+        unseal = 15,
         _,
     };
 
@@ -365,6 +367,47 @@ pub const protocol = struct {
 
     pub const signature_len = 3864 + AttestRest.len;
 
+    pub const label_len = 32;
+    /// A blob is this much longer than its message: a header and a tag.
+    pub const blob_overhead = 80;
+    pub const max_sealed = 3968;
+
+    /// The data of a `seal` request.
+    pub const Seal = struct {
+        label: *const [label_len]u8,
+        message: []const u8,
+
+        pub fn encode(self: Seal, out: []u8) []u8 {
+            @memcpy(out[0..label_len], self.label);
+            @memcpy(out[label_len..][0..self.message.len], self.message);
+            return out[0 .. label_len + self.message.len];
+        }
+
+        pub fn decode(data: []const u8) ?Seal {
+            if (data.len <= label_len or data.len - label_len > max_sealed) return null;
+            return .{ .label = data[0..label_len], .message = data[label_len..] };
+        }
+    };
+
+    /// The data of an `unseal` request. The blob is opaque to the host.
+    pub const Unseal = struct {
+        label: *const [label_len]u8,
+        blob: []const u8,
+
+        pub fn encode(self: Unseal, out: []u8) []u8 {
+            @memcpy(out[0..label_len], self.label);
+            @memcpy(out[label_len..][0..self.blob.len], self.blob);
+            return out[0 .. label_len + self.blob.len];
+        }
+
+        pub fn decode(data: []const u8) ?Unseal {
+            if (data.len < label_len) return null;
+            const blob = data[label_len..];
+            if (blob.len <= blob_overhead or blob.len > max_sealed + blob_overhead) return null;
+            return .{ .label = data[0..label_len], .blob = blob };
+        }
+    };
+
     /// The data of a hello reply.
     pub const Hello = struct {
         first_version: u8,
@@ -529,6 +572,8 @@ pub const Failure = union(enum) {
     bad_reply,
     /// The length of the image does not fit its manifest.
     bad_image,
+    /// The output does not fit the result. Nothing was sent.
+    buffer_too_small,
 };
 
 /// A command that burns fuses gets this many times the limit of the caller.
@@ -545,6 +590,7 @@ pub const ProvisionResult = union(enum) { ok: protocol.Provisioned, failed: Fail
 pub const FloorResult = union(enum) { ok: protocol.Floors, failed: Failure };
 pub const ChallengeResult = union(enum) { ok: [protocol.JtagChallenge.len]u8, failed: Failure };
 pub const KeyResult = union(enum) { ok: u32, failed: Failure };
+pub const SealResult = union(enum) { ok: []u8, failed: Failure };
 
 /// Who serves the channel.
 pub const Peer = union(enum) { rom, firmware, failed: Failure };
@@ -781,6 +827,62 @@ pub const Host = struct {
         };
         @memcpy(signature[first.signature_start.len..], rest.signature_end);
         return null;
+    }
+
+    /// Seals a message under `label` and copies the blob to `out`. It clears
+    /// `buf`, which has the plain message.
+    pub fn seal(
+        self: *Host,
+        buf: *[buffer_len]u8,
+        label: *const [protocol.label_len]u8,
+        message: []const u8,
+        out: []u8,
+        limit: Limit,
+    ) SealResult {
+        defer std.crypto.secureZero(u8, buf);
+        if (message.len == 0 or message.len > protocol.max_sealed) return .{ .failed = .{ .send = error.BadLength } };
+        const request = protocol.Seal{ .label = label, .message = message };
+        const len = request.encode(buf[protocol.header_len..]).len;
+        return self.transform(buf, .seal, len, message.len + protocol.blob_overhead, out, limit);
+    }
+
+    /// Opens a blob from `seal` and copies the message to `out`. It clears
+    /// `buf`, which has the plain message.
+    pub fn unseal(
+        self: *Host,
+        buf: *[buffer_len]u8,
+        label: *const [protocol.label_len]u8,
+        blob: []const u8,
+        out: []u8,
+        limit: Limit,
+    ) SealResult {
+        defer std.crypto.secureZero(u8, buf);
+        if (blob.len <= protocol.blob_overhead or blob.len > protocol.max_sealed + protocol.blob_overhead)
+            return .{ .failed = .{ .send = error.BadLength } };
+        const request = protocol.Unseal{ .label = label, .blob = blob };
+        const len = request.encode(buf[protocol.header_len..]).len;
+        return self.transform(buf, .unseal, len, blob.len - protocol.blob_overhead, out, limit);
+    }
+
+    // Sends a request whose reply has a known length, and copies the reply out.
+    fn transform(
+        self: *Host,
+        buf: *[buffer_len]u8,
+        command: protocol.Command,
+        len: usize,
+        reply_len: usize,
+        out: []u8,
+        limit: Limit,
+    ) SealResult {
+        if (out.len < reply_len) return .{ .failed = .buffer_too_small };
+        switch (self.exchange(buf, command, len, limit)) {
+            .failed => |failure| return .{ .failed = failure },
+            .data => |data| {
+                if (data.len != reply_len) return .{ .failed = .bad_reply };
+                @memcpy(out[0..reply_len], data);
+                return .{ .ok = out[0..reply_len] };
+            },
+        }
     }
 
     /// Only the boot ROM lists `load_start` in its hello reply.
@@ -1207,6 +1309,22 @@ const Rom = struct {
                 const signature = testSignature();
                 len += (protocol.AttestRest{ .signature_end = signature[3864..] }).encode(reply[protocol.header_len..]).len;
             },
+            // The blob is 80 fixed bytes, then the message with all bits flipped.
+            .seal => if (protocol.Seal.decode(data)) |asked| {
+                const blob = reply[protocol.header_len..][0 .. protocol.blob_overhead + asked.message.len];
+                @memset(blob[0..protocol.blob_overhead], 0x77);
+                for (blob[protocol.blob_overhead..], asked.message) |*to, from| to.* = ~from;
+                len += blob.len;
+            } else {
+                status = .bad_length;
+            },
+            .unseal => if (protocol.Unseal.decode(data)) |asked| {
+                const message = reply[protocol.header_len..][0 .. asked.blob.len - protocol.blob_overhead];
+                for (message, asked.blob[protocol.blob_overhead..]) |*to, from| to.* = ~from;
+                len += message.len;
+            } else {
+                status = .bad_length;
+            },
             .raise_floor => len += (protocol.Floors{ .enclave = 7, .main = 9 }).encode(reply[protocol.header_len..]).len,
             .jtag_challenge => len += (protocol.JtagChallenge{ .bytes = @splat(0x44) }).encode(reply[protocol.header_len..]).len,
             .jtag_unlock => if (protocol.JtagUnlock.decode(data) != null) {
@@ -1607,4 +1725,96 @@ test "asp_mailbox fails an attestation when one of the two parts fails" {
     rom = .{ .short_reply = true };
     try std.testing.expectEqual(Failure.bad_reply, host.attestKey(&buf, &public_key, .{ .polls = 4 }).failed);
     try std.testing.expectEqual(Failure.bad_reply, host.attest(&buf, &bytes, &evidence, &signature, .{ .polls = 4 }).?);
+}
+
+test "asp_mailbox protocol keeps the layout of seal and unseal" {
+    var out: [buffer_len]u8 = undefined;
+    const label: [32]u8 = @splat(0x11);
+    const long: [4049]u8 = @splat(0x22);
+
+    const seal = protocol.Seal{ .label = &label, .message = "hi" };
+    try std.testing.expectEqualSlices(u8, &(label ++ "hi".*), seal.encode(&out));
+    try std.testing.expectEqualDeep(seal, protocol.Seal.decode(out[0..34]).?);
+    try std.testing.expectEqual(@as(?protocol.Seal, null), protocol.Seal.decode(out[0..32]));
+    try std.testing.expect(protocol.Seal.decode(out[0 .. 32 + 3968]) != null);
+    try std.testing.expectEqual(@as(?protocol.Seal, null), protocol.Seal.decode(out[0 .. 32 + 3969]));
+
+    const unseal = protocol.Unseal{ .label = &label, .blob = long[0..81] };
+    try std.testing.expectEqualSlices(u8, &(label ++ long[0..81].*), unseal.encode(&out));
+    try std.testing.expectEqualDeep(unseal, protocol.Unseal.decode(out[0..113]).?);
+    try std.testing.expectEqual(@as(?protocol.Unseal, null), protocol.Unseal.decode(out[0..112]));
+    try std.testing.expect(protocol.Unseal.decode(out[0 .. 32 + 4048]) != null);
+    try std.testing.expectEqual(@as(?protocol.Unseal, null), protocol.Unseal.decode(out[0 .. 32 + 4049]));
+
+    try std.testing.expectEqual(@as(u16, 14), @backingInt(protocol.Command.seal));
+    try std.testing.expectEqual(@as(u16, 15), @backingInt(protocol.Command.unseal));
+}
+
+test "asp_mailbox seals and unseals a message" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    const label: [32]u8 = @splat(0x5a);
+    var message: [protocol.max_sealed]u8 = undefined;
+    for (&message, 0..) |*b, i| b.* = @truncate(i *% 7);
+
+    for ([_]usize{ 1, protocol.max_sealed }) |len| {
+        var sealed: [buffer_len]u8 = undefined;
+        const blob = host.seal(&buf, &label, message[0..len], &sealed, .{ .polls = 4 }).ok;
+        try std.testing.expectEqual(len + protocol.blob_overhead, blob.len);
+        try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+
+        var opened: [protocol.max_sealed]u8 = undefined;
+        const plain = host.unseal(&buf, &label, blob, &opened, .{ .polls = 4 }).ok;
+        try std.testing.expectEqualSlices(u8, message[0..len], plain);
+        try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    }
+}
+
+test "asp_mailbox clears the buffer when a seal or unseal fails" {
+    var rom = Rom{ .fail_at = 0, .status = .old_version };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    const label: [32]u8 = @splat(1);
+    const blob: [90]u8 = @splat(2);
+    var out: [128]u8 = undefined;
+    const old = Failure{ .status = .old_version };
+
+    try std.testing.expectEqual(old, host.seal(&buf, &label, "secret", &out, .{ .polls = 4 }).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    rom = .{ .fail_at = 0, .status = .old_version };
+    try std.testing.expectEqual(old, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
+
+    // A reply whose length does not match the request.
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.seal(&buf, &label, "secret", &out, .{ .polls = 4 }).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    try std.testing.expectEqual(Failure.bad_reply, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+
+    fake.server = null;
+    try std.testing.expectEqual(Failure.timeout, host.seal(&buf, &label, "secret", &out, .{ .polls = 4 }).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+}
+
+test "asp_mailbox sends nothing when a seal or unseal does not fit" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = @splat(0xaa);
+    const label: [32]u8 = @splat(1);
+    const long: [4049]u8 = @splat(2);
+    var out: [buffer_len]u8 = undefined;
+    const bad_length = Failure{ .send = error.BadLength };
+
+    for ([_][]const u8{ long[0..0], long[0..3969] }) |message|
+        try std.testing.expectEqual(bad_length, host.seal(&buf, &label, message, &out, .{ .polls = 4 }).failed);
+    for ([_][]const u8{ long[0..80], &long }) |blob|
+        try std.testing.expectEqual(bad_length, host.unseal(&buf, &label, blob, &out, .{ .polls = 4 }).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    try std.testing.expectEqual(Failure.buffer_too_small, host.seal(&buf, &label, "secret", out[0..85], .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(Failure.buffer_too_small, host.unseal(&buf, &label, long[0..90], out[0..9], .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(@as(u32, 0), rom.requests);
 }
