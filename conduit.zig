@@ -90,6 +90,7 @@ pub const driver = struct {
     pub const harbor_sdio = @import("conduit/driver/harbor_sdio.zig");
     pub const harbor_eth = @import("conduit/driver/harbor_eth.zig");
     pub const sd_spi = @import("conduit/driver/sd_spi.zig");
+    pub const asp_boot = @import("conduit/driver/asp_boot.zig");
     pub const asp_mailbox = @import("conduit/driver/asp_mailbox.zig");
     pub const virtio_blk = @import("conduit/driver/virtio_blk.zig");
     pub const virtio_gpu = @import("conduit/driver/virtio_gpu.zig");
@@ -163,7 +164,7 @@ test {
         driver.sf32lb52_hpsys_cfg, driver.sf32lb52_hpsys_aon, driver.sf32lb52_pdm,   driver.sf32lb52_pmuc,
         driver.sf32lb52_rtc,       driver.sf32lb52_pinmux,    driver.sf32lb52_spi,   driver.sf32lb52_trng,
         driver.sf32lb52_tsen,      driver.sf32lb52_timer,     driver.sf32lb52_usart, driver.sf32lb52_wdt,
-        driver.harbor_eth,         driver.virtio_transport,   driver.asp_mailbox,
+        driver.harbor_eth,         driver.virtio_transport,   driver.asp_mailbox,    driver.asp_boot,
     }) |d| _ = d;
     if (config.have_dtree) _ = backend.dtree;
     if (config.have_almanac) _ = backend.almanac;
