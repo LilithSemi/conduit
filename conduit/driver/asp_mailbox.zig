@@ -83,6 +83,9 @@ pub const protocol = struct {
         unseal = 15,
         extend = 16,
         lock_reports = 17,
+        counter_step = 18,
+        save_table = 19,
+        load_table = 20,
         _,
     };
 
@@ -377,17 +380,82 @@ pub const protocol = struct {
     pub const blob_overhead = 80;
     pub const max_sealed = 3968;
 
+    pub const slot_count = 32;
+    pub const table_blob_len = 240;
+    /// The most bytes to or from the storage part in one exchange.
+    pub const max_exchange = 512;
+
+    /// The data of a `counter_step` request.
+    pub const CounterStep = struct {
+        what: What,
+        /// The last answer of the storage part. Only `answer` has these bytes.
+        answer: []const u8 = &.{},
+
+        pub const What = enum(u8) { start = 1, answer = 2, raise = 3, set_up = 4 };
+
+        pub fn encode(self: CounterStep, out: []u8) []u8 {
+            out[0..4].* = .{ @backingInt(self.what), 0, 0, 0 };
+            @memmove(out[4..][0..self.answer.len], self.answer);
+            return out[0 .. 4 + self.answer.len];
+        }
+
+        pub fn decode(data: []const u8) ?CounterStep {
+            if (data.len < 4 or data.len - 4 > max_exchange or !std.mem.allEqual(u8, data[1..4], 0)) return null;
+            const what: What = switch (data[0]) {
+                1...4 => @fromBackingInt(data[0]),
+                else => return null,
+            };
+            if (what != .answer and data.len != 4) return null;
+            return .{ .what = what, .answer = data[4..] };
+        }
+    };
+
+    /// The data of a `counter_step` reply.
+    pub const CounterReply = struct {
+        state: State,
+        /// The number of bytes to read from the part.
+        read_len: u16,
+        count: u32,
+        /// The bytes to send to the part. They can have a key.
+        send: []const u8,
+
+        pub const State = enum(u8) { done = 0, exchange = 1 };
+
+        pub fn encode(self: CounterReply, out: []u8) []u8 {
+            out[0..2].* = .{ @backingInt(self.state), 0 };
+            std.mem.writeInt(u16, out[2..4], self.read_len, .little);
+            std.mem.writeInt(u32, out[4..8], self.count, .little);
+            @memcpy(out[8..][0..self.send.len], self.send);
+            return out[0 .. 8 + self.send.len];
+        }
+
+        pub fn decode(data: []const u8) ?CounterReply {
+            if (data.len < 8 or data.len - 8 > max_exchange or data[1] != 0) return null;
+            const state: State = switch (data[0]) {
+                0 => .done,
+                1 => .exchange,
+                else => return null,
+            };
+            const read_len = std.mem.readInt(u16, data[2..4], .little);
+            if (read_len > max_exchange) return null;
+            if (state == .done and (read_len != 0 or data.len != 8)) return null;
+            return .{ .state = state, .read_len = read_len, .count = std.mem.readInt(u32, data[4..8], .little), .send = data[8..] };
+        }
+    };
+
     /// The data of a `seal` request. Bits 0 and 1 of `reports` choose report
-    /// registers that the blob is bound to.
+    /// registers that the blob is bound to. A `slot` of 1 to `slot_count` gives
+    /// replay protection, and 0 gives none.
     pub const Seal = struct {
         reports: u8,
+        slot: u8,
         label: *const [label_len]u8,
         message: []const u8,
 
         const fixed_len = 4 + label_len;
 
         pub fn encode(self: Seal, out: []u8) []u8 {
-            out[0..4].* = .{ self.reports, 0, 0, 0 };
+            out[0..4].* = .{ self.reports, self.slot, 0, 0 };
             @memcpy(out[4..fixed_len], self.label);
             @memcpy(out[fixed_len..][0..self.message.len], self.message);
             return out[0 .. fixed_len + self.message.len];
@@ -395,8 +463,8 @@ pub const protocol = struct {
 
         pub fn decode(data: []const u8) ?Seal {
             if (data.len <= fixed_len or data.len - fixed_len > max_sealed) return null;
-            if (!std.mem.allEqual(u8, data[1..4], 0)) return null;
-            return .{ .reports = data[0], .label = data[4..fixed_len], .message = data[fixed_len..] };
+            if (data[1] > slot_count or !std.mem.allEqual(u8, data[2..4], 0)) return null;
+            return .{ .reports = data[0], .slot = data[1], .label = data[4..fixed_len], .message = data[fixed_len..] };
         }
     };
 
@@ -640,6 +708,18 @@ pub const KeyResult = union(enum) { ok: u32, failed: Failure };
 pub const SealResult = union(enum) { ok: []u8, failed: Failure };
 pub const ReportResult = union(enum) { ok: [protocol.Extended.len]u8, failed: Failure };
 
+/// The most exchanges with the storage part in one counter step.
+pub const max_exchanges = 16;
+
+pub const CounterResult = union(enum) {
+    /// The count of the counter.
+    ok: u32,
+    failed: Failure,
+    /// The error of the function of the caller.
+    exchange_failed: anyerror,
+    too_many_exchanges,
+};
+
 /// Who serves the channel.
 pub const Peer = union(enum) { rom, firmware, failed: Failure };
 
@@ -878,11 +958,13 @@ pub const Host = struct {
     }
 
     /// Seals a message under `label` and copies the blob to `out`. It clears
-    /// `buf`, which has the plain message. See `protocol.Seal` for `reports`.
+    /// `buf`, which has the plain message. See `protocol.Seal` for
+    /// `reports` and `slot`.
     pub fn seal(
         self: *Host,
         buf: *[buffer_len]u8,
         reports: u8,
+        slot: u8,
         label: *const [protocol.label_len]u8,
         message: []const u8,
         out: []u8,
@@ -890,7 +972,7 @@ pub const Host = struct {
     ) SealResult {
         defer std.crypto.secureZero(u8, buf);
         if (message.len == 0 or message.len > protocol.max_sealed) return .{ .failed = .{ .send = error.BadLength } };
-        const request = protocol.Seal{ .reports = reports, .label = label, .message = message };
+        const request = protocol.Seal{ .reports = reports, .slot = slot, .label = label, .message = message };
         const len = request.encode(buf[protocol.header_len..]).len;
         return self.transform(buf, .seal, len, message.len + protocol.blob_overhead, out, limit);
     }
@@ -958,6 +1040,64 @@ pub const Host = struct {
     /// Locks the report registers against more hashes.
     pub fn lockReports(self: *Host, buf: *[buffer_len]u8, limit: Limit) ?Failure {
         return switch (self.exchange(buf, .lock_reports, 0, limit)) {
+            .failed => |failure| failure,
+            .data => null,
+        };
+    }
+
+    /// Runs one counter operation. The ASP cannot reach the storage part, so
+    /// `transfer` sends the bytes to it and fills `answer`, and also does the
+    /// busy wait. `limit` applies to each request. It clears `buf` and the
+    /// mailbox buffer, because `set_up` sends a key in the clear.
+    pub fn stepCounter(
+        self: *Host,
+        buf: *[buffer_len]u8,
+        what: protocol.CounterStep.What,
+        context: anytype,
+        comptime transfer: fn (@TypeOf(context), send: []const u8, answer: []u8) anyerror!void,
+        limit: Limit,
+    ) CounterResult {
+        defer std.crypto.secureZero(u8, buf);
+        var request = protocol.CounterStep{ .what = what };
+        var exchanges: u32 = 0;
+        while (true) : (exchanges += 1) {
+            const len = request.encode(buf[protocol.header_len..]).len;
+            const result = self.exchange(buf, .counter_step, len, limit);
+            self.wipe();
+            const data = switch (result) {
+                .failed => |failure| return .{ .failed = failure },
+                .data => |data| data,
+            };
+            const reply = protocol.CounterReply.decode(data) orelse return .{ .failed = .bad_reply };
+            if (reply.state == .done) return .{ .ok = reply.count };
+            if (exchanges == max_exchanges) return .too_many_exchanges;
+            // The upper half of `buf` is free: `send` is in the lower half.
+            const answer = buf[buffer_len / 2 ..][0..reply.read_len];
+            transfer(context, reply.send, answer) catch |err| return .{ .exchange_failed = err };
+            request = .{ .what = .answer, .answer = answer };
+        }
+    }
+
+    /// Copies the slot table to `out`, sealed.
+    pub fn saveTable(self: *Host, buf: *[buffer_len]u8, out: *[protocol.table_blob_len]u8, limit: Limit) ?Failure {
+        switch (self.exchange(buf, .save_table, 0, limit)) {
+            .failed => |failure| return failure,
+            .data => |data| {
+                if (data.len != out.len) return .bad_reply;
+                @memcpy(out, data);
+                return null;
+            },
+        }
+    }
+
+    /// Loads a table from `saveTable`. Null gives an empty table.
+    pub fn loadTable(self: *Host, buf: *[buffer_len]u8, blob: ?*const [protocol.table_blob_len]u8, limit: Limit) ?Failure {
+        var len: usize = 0;
+        if (blob) |b| {
+            @memcpy(buf[protocol.header_len..][0..b.len], b);
+            len = b.len;
+        }
+        return switch (self.exchange(buf, .load_table, len, limit)) {
             .failed => |failure| failure,
             .data => null,
         };
@@ -1322,6 +1462,10 @@ const Rom = struct {
     checked: ?u32 = null,
     closed: ?protocol.Close = null,
     short_reply: bool = false,
+    exchanges: u32 = 0,
+    answers: u32 = 0,
+    first_step: ?protocol.CounterStep.What = null,
+    table_len: ?usize = null,
     register: ?u8 = null,
     reports: ?u8 = null,
     locked: bool = false,
@@ -1416,6 +1560,29 @@ const Rom = struct {
                 status = .bad_length;
             },
             .lock_reports => self.locked = true,
+            .counter_step => if (protocol.CounterStep.decode(data)) |step| {
+                if (step.what == .answer) {
+                    self.answers += 1;
+                    const wanted: [3]u8 = @splat(@intCast(0xa0 + self.answers - 1));
+                    if (!std.mem.eql(u8, step.answer, &wanted)) status = .bad_header;
+                } else {
+                    self.first_step = step.what;
+                    self.answers = 0;
+                }
+                const send = [_]u8{ 0xc0, @intCast(self.answers) };
+                const next: protocol.CounterReply = if (self.answers < self.exchanges)
+                    .{ .state = .exchange, .read_len = 3, .count = 0, .send = &send }
+                else
+                    .{ .state = .done, .read_len = 0, .count = 41, .send = &.{} };
+                len += next.encode(reply[protocol.header_len..]).len;
+            } else {
+                status = .bad_length;
+            },
+            .save_table => {
+                @memset(reply[protocol.header_len..][0..protocol.table_blob_len], 0x7b);
+                len += protocol.table_blob_len;
+            },
+            .load_table => self.table_len = data.len,
             .raise_floor => len += (protocol.Floors{ .enclave = 7, .main = 9 }).encode(reply[protocol.header_len..]).len,
             .jtag_challenge => len += (protocol.JtagChallenge{ .bytes = @splat(0x44) }).encode(reply[protocol.header_len..]).len,
             .jtag_unlock => if (protocol.JtagUnlock.decode(data) != null) {
@@ -1823,7 +1990,7 @@ test "asp_mailbox protocol keeps the layout of seal and unseal" {
     const label: [32]u8 = @splat(0x11);
     const long: [4049]u8 = @splat(0x22);
 
-    const seal = protocol.Seal{ .reports = 3, .label = &label, .message = "hi" };
+    const seal = protocol.Seal{ .reports = 3, .slot = 0, .label = &label, .message = "hi" };
     try std.testing.expectEqualSlices(u8, &(.{ 3, 0, 0, 0 } ++ label ++ "hi".*), seal.encode(&out));
     try std.testing.expectEqualDeep(seal, protocol.Seal.decode(out[0..38]).?);
     try std.testing.expectEqual(@as(?protocol.Seal, null), protocol.Seal.decode(out[0..36]));
@@ -1855,7 +2022,7 @@ test "asp_mailbox seals and unseals a message" {
 
     for ([_]usize{ 1, protocol.max_sealed }) |len| {
         var sealed: [buffer_len]u8 = undefined;
-        const blob = host.seal(&buf, 1, &label, message[0..len], &sealed, .{ .polls = 4 }).ok;
+        const blob = host.seal(&buf, 1, 0, &label, message[0..len], &sealed, .{ .polls = 4 }).ok;
         try std.testing.expectEqual(len + protocol.blob_overhead, blob.len);
         try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
 
@@ -1876,20 +2043,20 @@ test "asp_mailbox clears the buffer when a seal or unseal fails" {
     var out: [128]u8 = undefined;
     const old = Failure{ .status = .old_version };
 
-    try std.testing.expectEqual(old, host.seal(&buf, 1, &label, "secret", &out, .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(old, host.seal(&buf, 1, 0, &label, "secret", &out, .{ .polls = 4 }).failed);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
     rom = .{ .fail_at = 0, .status = .old_version };
     try std.testing.expectEqual(old, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
 
     // A reply whose length does not match the request.
     rom = .{ .short_reply = true };
-    try std.testing.expectEqual(Failure.bad_reply, host.seal(&buf, 1, &label, "secret", &out, .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(Failure.bad_reply, host.seal(&buf, 1, 0, &label, "secret", &out, .{ .polls = 4 }).failed);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
     try std.testing.expectEqual(Failure.bad_reply, host.unseal(&buf, &label, &blob, &out, .{ .polls = 4 }).failed);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
 
     fake.server = null;
-    try std.testing.expectEqual(Failure.timeout, host.seal(&buf, 1, &label, "secret", &out, .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(Failure.timeout, host.seal(&buf, 1, 0, &label, "secret", &out, .{ .polls = 4 }).failed);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
 }
 
@@ -1904,11 +2071,11 @@ test "asp_mailbox sends nothing when a seal or unseal does not fit" {
     const bad_length = Failure{ .send = error.BadLength };
 
     for ([_][]const u8{ long[0..0], long[0..3969] }) |message|
-        try std.testing.expectEqual(bad_length, host.seal(&buf, 1, &label, message, &out, .{ .polls = 4 }).failed);
+        try std.testing.expectEqual(bad_length, host.seal(&buf, 1, 0, &label, message, &out, .{ .polls = 4 }).failed);
     for ([_][]const u8{ long[0..80], &long }) |blob|
         try std.testing.expectEqual(bad_length, host.unseal(&buf, &label, blob, &out, .{ .polls = 4 }).failed);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
-    try std.testing.expectEqual(Failure.buffer_too_small, host.seal(&buf, 1, &label, "secret", out[0..85], .{ .polls = 4 }).failed);
+    try std.testing.expectEqual(Failure.buffer_too_small, host.seal(&buf, 1, 0, &label, "secret", out[0..85], .{ .polls = 4 }).failed);
     try std.testing.expectEqual(Failure.buffer_too_small, host.unseal(&buf, &label, long[0..90], out[0..9], .{ .polls = 4 }).failed);
     try std.testing.expectEqual(@as(u32, 0), rom.requests);
 }
@@ -1994,6 +2161,138 @@ test "asp_mailbox sends the report choice with a seal" {
     const label: [32]u8 = @splat(1);
     var out: [128]u8 = undefined;
 
-    _ = host.seal(&buf, 2, &label, "hi", &out, .{ .polls = 4 }).ok;
+    _ = host.seal(&buf, 2, 0, &label, "hi", &out, .{ .polls = 4 }).ok;
     try std.testing.expectEqual(@as(?u8, 2), rom.reports);
+}
+
+test "asp_mailbox protocol keeps the layout of the replay commands" {
+    var out: [600]u8 = @splat(0xaa);
+    const bytes: [513]u8 = @splat(0x11);
+
+    const step = protocol.CounterStep{ .what = .answer, .answer = bytes[0..2] };
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0x11, 0x11 }, step.encode(&out));
+    try std.testing.expectEqualDeep(step, protocol.CounterStep.decode(out[0..6]).?);
+    try std.testing.expectEqual(@as(?protocol.CounterStep, null), protocol.CounterStep.decode(out[0..3]));
+    for ([_][]const u8{ &.{ 0, 0, 0, 0 }, &.{ 5, 0, 0, 0 }, &.{ 1, 1, 0, 0 }, &.{ 1, 0, 0, 1 }, &.{ 1, 0, 0, 0, 9 }, &.{ 3, 0, 0, 0, 9 }, &.{ 4, 0, 0, 0, 9 } }) |bad|
+        try std.testing.expectEqual(@as(?protocol.CounterStep, null), protocol.CounterStep.decode(bad));
+    for ([_]protocol.CounterStep.What{ .start, .answer, .raise, .set_up }) |what|
+        try std.testing.expect(protocol.CounterStep.decode((protocol.CounterStep{ .what = what }).encode(&out)) != null);
+    var long: [4 + 513]u8 = @splat(0);
+    long[0] = 2;
+    try std.testing.expect(protocol.CounterStep.decode(long[0..516]) != null);
+    try std.testing.expectEqual(@as(?protocol.CounterStep, null), protocol.CounterStep.decode(&long));
+
+    const reply = protocol.CounterReply{ .state = .exchange, .read_len = 0x0102, .count = 0x03040506, .send = bytes[0..1] };
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2, 1, 6, 5, 4, 3, 0x11 }, reply.encode(&out));
+    try std.testing.expectEqualDeep(reply, protocol.CounterReply.decode(out[0..9]).?);
+    try std.testing.expectEqual(@as(?protocol.CounterReply, null), protocol.CounterReply.decode(out[0..7]));
+    for ([_][]const u8{
+        &.{ 2, 0, 0, 0, 0, 0, 0, 0 },
+        &.{ 1, 1, 0, 0, 0, 0, 0, 0 },
+        // A read of 513 bytes.
+        &.{ 1, 0, 1, 2, 0, 0, 0, 0 },
+        // `done` with a length, then with bytes.
+        &.{ 0, 0, 1, 0, 0, 0, 0, 0 },
+        &.{ 0, 0, 0, 0, 0, 0, 0, 0, 9 },
+    }) |bad|
+        try std.testing.expectEqual(@as(?protocol.CounterReply, null), protocol.CounterReply.decode(bad));
+
+    const label: [32]u8 = @splat(0x22);
+    const seal = protocol.Seal{ .reports = 1, .slot = 32, .label = &label, .message = "x" };
+    try std.testing.expectEqualSlices(u8, &.{ 1, 32, 0, 0 }, seal.encode(&out)[0..4]);
+    try std.testing.expectEqualDeep(seal, protocol.Seal.decode(out[0..37]).?);
+    out[1] = 33;
+    try std.testing.expectEqual(@as(?protocol.Seal, null), protocol.Seal.decode(out[0..37]));
+
+    try std.testing.expectEqual(@as(u16, 18), @backingInt(protocol.Command.counter_step));
+    try std.testing.expectEqual(@as(u16, 19), @backingInt(protocol.Command.save_table));
+    try std.testing.expectEqual(@as(u16, 20), @backingInt(protocol.Command.load_table));
+    try std.testing.expectEqual(@as(usize, 240), protocol.table_blob_len);
+    try std.testing.expectEqual(@as(usize, 512), protocol.max_exchange);
+    try std.testing.expectEqual(@as(usize, 32), protocol.slot_count);
+}
+
+// The storage part of the caller. It checks what the ASP told it to send.
+const Part = struct {
+    fake: *Fake,
+    calls: u32 = 0,
+    fails: bool = false,
+
+    fn transfer(self: *Part, send: []const u8, answer: []u8) anyerror!void {
+        if (self.fails) return error.PartBusy;
+        try std.testing.expectEqualSlices(u8, &.{ 0xc0, @intCast(self.calls) }, send);
+        try std.testing.expectEqual(@as(usize, 3), answer.len);
+        // The reply that had these bytes is gone from the mailbox.
+        try std.testing.expect(std.mem.allEqual(u8, &self.fake.buffer, 0));
+        @memset(answer, @intCast(0xa0 + self.calls));
+        self.calls += 1;
+    }
+};
+
+test "asp_mailbox steps the counter with the part of the caller" {
+    var rom = Rom{ .exchanges = 3 };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    var part = Part{ .fake = &fake };
+
+    try std.testing.expectEqual(@as(u32, 41), host.stepCounter(&buf, .set_up, &part, Part.transfer, .{ .polls = 4 }).ok);
+    try std.testing.expectEqual(@as(u32, 3), part.calls);
+    try std.testing.expectEqual(@as(u32, 4), rom.requests);
+    try std.testing.expectEqual(@as(?protocol.CounterStep.What, .set_up), rom.first_step);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &fake.buffer, 0));
+
+    rom = .{};
+    part.calls = 0;
+    try std.testing.expectEqual(@as(u32, 41), host.stepCounter(&buf, .start, &part, Part.transfer, .{ .polls = 4 }).ok);
+    try std.testing.expectEqual(@as(u32, 0), part.calls);
+}
+
+test "asp_mailbox stops a counter step that fails" {
+    var rom = Rom{ .exchanges = max_exchanges };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+    var part = Part{ .fake = &fake };
+    const limit = Limit{ .polls = 4 };
+
+    try std.testing.expectEqual(@as(u32, 41), host.stepCounter(&buf, .raise, &part, Part.transfer, limit).ok);
+    try std.testing.expectEqual(@as(u32, 16), part.calls);
+
+    rom = .{ .exchanges = max_exchanges + 1 };
+    part.calls = 0;
+    try std.testing.expectEqual(CounterResult.too_many_exchanges, host.stepCounter(&buf, .raise, &part, Part.transfer, limit));
+    try std.testing.expectEqual(@as(u32, 16), part.calls);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+
+    rom = .{ .exchanges = 1 };
+    part = .{ .fake = &fake, .fails = true };
+    try std.testing.expectEqual(CounterResult{ .exchange_failed = error.PartBusy }, host.stepCounter(&buf, .start, &part, Part.transfer, limit));
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+
+    rom = .{ .fail_at = 0, .status = .wrong_state };
+    try std.testing.expectEqual(CounterResult{ .failed = .{ .status = .wrong_state } }, host.stepCounter(&buf, .start, &part, Part.transfer, limit));
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(CounterResult{ .failed = .bad_reply }, host.stepCounter(&buf, .start, &part, Part.transfer, limit));
+}
+
+test "asp_mailbox saves and loads the slot table" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+
+    var blob: [protocol.table_blob_len]u8 = undefined;
+    try std.testing.expectEqual(@as(?Failure, null), host.saveTable(&buf, &blob, .{ .polls = 4 }));
+    try std.testing.expectEqualSlices(u8, &@as([240]u8, @splat(0x7b)), &blob);
+    try std.testing.expectEqual(@as(?Failure, null), host.loadTable(&buf, &blob, .{ .polls = 4 }));
+    try std.testing.expectEqual(@as(?usize, 240), rom.table_len);
+    try std.testing.expectEqual(@as(?Failure, null), host.loadTable(&buf, null, .{ .polls = 4 }));
+    try std.testing.expectEqual(@as(?usize, 0), rom.table_len);
+
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.saveTable(&buf, &blob, .{ .polls = 4 }).?);
+    rom = .{ .fail_at = 0, .status = .bad_signature };
+    try std.testing.expectEqual(Failure{ .status = .bad_signature }, host.loadTable(&buf, &blob, .{ .polls = 4 }).?);
 }
