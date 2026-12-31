@@ -46,7 +46,11 @@ pub const Speed = enum(u2) {
 
 pub const Options = struct {
     clock_hz: u32,
-    phy_addr: u5,
+    /// Null makes `init` scan the MDIO bus for the PHY.
+    phy_addr: ?u5,
+    /// The PHY adds the RGMII clock delays, as for phy-mode "rgmii-id".
+    /// Only the RTL8211E has this setting here.
+    rgmii_delays: bool = false,
     max_speed: Speed = .s1000,
     mac: [6]u8,
     now_us: *const fn () u64,
@@ -114,6 +118,11 @@ const PHY_ID2 = 3;
 const PHY_ANAR = 4;
 const PHY_GBCR = 9;
 const PHY_SSR = 17;
+const PHY_PAGE = 31;
+const RTL_EXT_PAGE = 30;
+const RTL_DELAY = 28;
+const RTL_DELAY_BITS: u16 = 0b111 << 11;
+const rtl8211e_id = 0x001c_c915;
 const BMCR_AN_RESTART: u16 = 1 << 9;
 const BMCR_AN_ENABLE: u16 = 1 << 12;
 const ANAR_100: u16 = 0b11 << 7;
@@ -137,6 +146,9 @@ pub const HarborEth = struct {
     tx_done: u8,
     speed: Speed,
     caps: u32,
+    /// The PHY address and ID after `init`.
+    phy_addr: u5,
+    phy_id: u32,
 
     pub fn bind(mmio: Mmio, bufs: *Buffers, opts: Options) HarborEth {
         const end = std.math.add(u64, @intFromPtr(bufs), @sizeOf(Buffers)) catch @panic("harbor_eth: buffers out of range");
@@ -152,10 +164,12 @@ pub const HarborEth = struct {
             .tx_done = 0,
             .speed = .s10,
             .caps = 0,
+            .phy_addr = opts.phy_addr orelse 0,
+            .phy_id = 0,
         };
     }
 
-    pub fn init(self: *HarborEth) error{ BadId, NoPhy }!void {
+    pub fn init(self: *HarborEth) error{ BadId, NoPhy, UnsupportedPhy }!void {
         if (self.mmio.read(u32, ID) != id_value) return error.BadId;
         self.caps = self.mmio.read(u32, HW_CAPS);
         if ((self.caps >> CAPS_DESC_LOG2_SHIFT) & 0xf != 4) return error.BadId;
@@ -166,10 +180,14 @@ pub const HarborEth = struct {
         if (!self.waitClear(STATUS, STATUS_PHY_RESET, phy_reset_timeout_us)) return error.NoPhy;
         self.mmio.write(u32, MDIO_DIV, mdioDiv(self.opts.clock_hz));
 
-        const id1 = self.mdioRead(PHY_ID1) orelse return error.NoPhy;
-        const id2 = self.mdioRead(PHY_ID2) orelse return error.NoPhy;
-        const phy_id = @as(u32, id1) << 16 | id2;
-        if (phy_id == 0 or phy_id == 0xffff_ffff) return error.NoPhy;
+        if (self.opts.phy_addr) |addr| {
+            self.phy_addr = addr;
+            self.phy_id = try self.readPhyId() orelse return error.NoPhy;
+        } else try self.scanPhy();
+        if (self.opts.rgmii_delays) {
+            if (self.phy_id != rtl8211e_id) return error.UnsupportedPhy;
+            try self.setRtlDelays();
+        }
 
         // The PHY must not get a speed that CTRL.SPEED cannot follow.
         const limit = self.maxSpeed();
@@ -183,8 +201,40 @@ pub const HarborEth = struct {
         if (!self.mdioWrite(PHY_BMCR, bmcr | BMCR_AN_ENABLE | BMCR_AN_RESTART)) return error.NoPhy;
     }
 
+    /// Null when no PHY answers at `phy_addr`.
+    fn readPhyId(self: *HarborEth) error{NoPhy}!?u32 {
+        const id1 = self.mdioRead(PHY_ID1) orelse return error.NoPhy;
+        const id2 = self.mdioRead(PHY_ID2) orelse return error.NoPhy;
+        const id = @as(u32, id1) << 16 | id2;
+        return if (id == 0 or id == 0xffff_ffff) null else id;
+    }
+
+    // Some PHYs also answer at address 0 as a broadcast address, so 0 is
+    // the last address to try.
+    fn scanPhy(self: *HarborEth) error{NoPhy}!void {
+        for (1..33) |i| {
+            self.phy_addr = @truncate(i);
+            if (try self.readPhyId()) |id| {
+                self.phy_id = id;
+                return;
+            }
+        }
+        return error.NoPhy;
+    }
+
+    // The RTL8211E keeps the delay setting in reg 28 of extension page
+    // 0xa4, which is on page 7.
+    fn setRtlDelays(self: *HarborEth) error{NoPhy}!void {
+        if (!self.mdioWrite(PHY_PAGE, 7)) return error.NoPhy;
+        if (!self.mdioWrite(RTL_EXT_PAGE, 0xa4)) return error.NoPhy;
+        const delay = self.mdioRead(RTL_DELAY) orelse return error.NoPhy;
+        if (!self.mdioWrite(RTL_DELAY, delay | RTL_DELAY_BITS)) return error.NoPhy;
+        if (!self.mdioWrite(PHY_PAGE, 0)) return error.NoPhy;
+    }
+
     /// Call link once after init. To link again, call stop, init and link.
-    /// It reads PHY reg 17 with the Marvell 88E1111 layout.
+    /// It reads PHY reg 17 with the Marvell 88E1111 layout. The RTL8211E
+    /// uses the same layout for these bits.
     pub fn link(self: *HarborEth, timeout_us: u64) ?Speed {
         const start_us = self.opts.now_us();
         while (true) {
@@ -285,7 +335,7 @@ pub const HarborEth = struct {
     }
 
     fn mdioCmd(self: *const HarborEth, reg: u5) u32 {
-        return @as(u32, reg) | @as(u32, self.opts.phy_addr) << MDIO_PHY_SHIFT;
+        return @as(u32, reg) | @as(u32, self.phy_addr) << MDIO_PHY_SHIFT;
     }
 
     fn waitClear(self: *HarborEth, off: usize, mask: u32, timeout_us: u64) bool {
@@ -427,6 +477,8 @@ const FakeMac = struct {
     phy_reset_reads: u32 = 0,
     phy_addr: u5 = 7,
     phy: [32]u16 = phy_default,
+    /// Reg 28 of RTL8211E extension page 0xa4.
+    rtl_delay: u16 = 0,
     bmcr_written: u16 = 0,
     tx_frames: usize = 0,
     tx_last: [buf_len]u8 = @splat(0),
@@ -539,13 +591,28 @@ const FakeMac = struct {
         if (v & MDIO_WRITE != 0) {
             if (phy != self.phy_addr) return;
             const value: u16 = @truncate(self.mdio_data);
-            if (reg == PHY_BMCR) {
+            if (reg == RTL_DELAY and self.rtlExtPage()) {
+                self.rtl_delay = value;
+            } else if (reg == PHY_BMCR) {
                 self.bmcr_written = value;
                 self.phy[reg] = value & ~BMCR_AN_RESTART;
             } else self.phy[reg] = value;
+        } else if (phy != self.phy_addr) {
+            self.mdio_data = 0xffff;
         } else {
-            self.mdio_data = if (phy == self.phy_addr) self.phy[reg] else 0xffff;
+            self.mdio_data = if (reg == RTL_DELAY and self.rtlExtPage()) self.rtl_delay else self.phy[reg];
         }
+    }
+
+    fn rtlExtPage(self: *const FakeMac) bool {
+        return self.phy[PHY_PAGE] == 7 and self.phy[RTL_EXT_PAGE] == 0xa4;
+    }
+
+    fn rtl8211e(addr: u5) FakeMac {
+        var fake = FakeMac{ .phy_addr = addr, .rtl_delay = 0x0123 };
+        fake.phy[PHY_ID1] = rtl8211e_id >> 16;
+        fake.phy[PHY_ID2] = rtl8211e_id & 0xffff;
+        return fake;
     }
 
     fn desc(r: *const Ring, slot: u32) *volatile Desc {
@@ -688,6 +755,64 @@ test "harbor_eth init without a phy gives NoPhy" {
     var stuck = FakeMac{ .mdio_stuck = true };
     eth = try testEth(&stuck, test_opts);
     try std.testing.expectError(error.NoPhy, eth.init());
+}
+
+test "harbor_eth init with no phy address finds the phy on the bus" {
+    var opts = test_opts;
+    opts.phy_addr = null;
+    for ([_]u5{ 1, 3, 31, 0 }) |addr| {
+        var fake = FakeMac{ .phy_addr = addr };
+        var eth = try testEth(&fake, opts);
+        try eth.init();
+        try std.testing.expectEqual(addr, eth.phy_addr);
+        try std.testing.expectEqual(@as(u32, 0x0141_0cc2), eth.phy_id);
+        try std.testing.expectEqual(BMCR_AN_ENABLE | BMCR_AN_RESTART, fake.bmcr_written & (BMCR_AN_ENABLE | BMCR_AN_RESTART));
+    }
+
+    var stuck = FakeMac{ .mdio_stuck = true };
+    var eth = try testEth(&stuck, opts);
+    try std.testing.expectError(error.NoPhy, eth.init());
+}
+
+test "harbor_eth init with no phy address and no phy gives NoPhy" {
+    var fake = FakeMac{};
+    fake.phy[PHY_ID1] = 0xffff;
+    fake.phy[PHY_ID2] = 0xffff;
+    var opts = test_opts;
+    opts.phy_addr = null;
+    var eth = try testEth(&fake, opts);
+    try std.testing.expectError(error.NoPhy, eth.init());
+    try std.testing.expectEqual(@as(u16, 0), fake.bmcr_written);
+}
+
+test "harbor_eth init sets the rgmii delays of an rtl8211e and goes back to page 0" {
+    var fake = FakeMac.rtl8211e(1);
+    var opts = test_opts;
+    opts.phy_addr = null;
+    opts.rgmii_delays = true;
+    var eth = try testEth(&fake, opts);
+    try eth.init();
+    try std.testing.expectEqual(@as(u5, 1), eth.phy_addr);
+    try std.testing.expectEqual(@as(u16, 0x0123 | 0b111 << 11), fake.rtl_delay);
+    try std.testing.expectEqual(@as(u16, 0), fake.phy[PHY_PAGE]);
+    try std.testing.expectEqual(Speed.s1000, eth.link(1000).?);
+}
+
+test "harbor_eth init leaves the delays when rgmii_delays is false" {
+    var fake = FakeMac.rtl8211e(7);
+    var eth = try testEth(&fake, test_opts);
+    try eth.init();
+    try std.testing.expectEqual(@as(u16, 0x0123), fake.rtl_delay);
+    try std.testing.expectEqual(@as(u16, 0), fake.phy[PHY_PAGE]);
+}
+
+test "harbor_eth init with rgmii_delays and a phy other than the rtl8211e gives UnsupportedPhy" {
+    var fake = FakeMac{};
+    var opts = test_opts;
+    opts.rgmii_delays = true;
+    var eth = try testEth(&fake, opts);
+    try std.testing.expectError(error.UnsupportedPhy, eth.init());
+    try std.testing.expectEqual(@as(u16, 0), fake.bmcr_written);
 }
 
 test "harbor_eth init sets mdio div 14 for 75 mhz and restarts auto-negotiation" {
