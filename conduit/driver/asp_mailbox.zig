@@ -86,6 +86,9 @@ pub const protocol = struct {
         counter_step = 18,
         save_table = 19,
         load_table = 20,
+        check_loader = 21,
+        kem_key = 22,
+        kem_open = 23,
         _,
     };
 
@@ -523,6 +526,63 @@ pub const protocol = struct {
         }
     };
 
+    pub const max_kem_secret = 2048;
+
+    /// The data of a `kem_key` reply: an ML-KEM-1024 public key.
+    pub const KemKey = struct {
+        public_key: *const [1568]u8,
+
+        pub const len = 1568;
+
+        pub fn encode(self: KemKey, out: []u8) []u8 {
+            @memcpy(out[0..len], self.public_key);
+            return out[0..len];
+        }
+
+        pub fn decode(data: []const u8) ?KemKey {
+            if (data.len != len) return null;
+            return .{ .public_key = data[0..len] };
+        }
+    };
+
+    /// The data of a `kem_open` request. The enclave removes its key at the
+    /// first one, also after an error.
+    pub const KemOpen = struct {
+        /// The reply is a blob from `seal` and not the plain secret.
+        sealed: bool,
+        /// As in `Seal`.
+        reports: u8,
+        label: *const [label_len]u8,
+        ciphertext: *const [1568]u8,
+        tag: *const [16]u8,
+        /// The encrypted secret.
+        secret: []const u8,
+
+        const fixed_len = 4 + label_len + 1568 + 16;
+
+        pub fn encode(self: KemOpen, out: []u8) []u8 {
+            out[0..4].* = .{ @intFromBool(self.sealed), self.reports, 0, 0 };
+            @memcpy(out[4..36], self.label);
+            @memcpy(out[36..1604], self.ciphertext);
+            @memcpy(out[1604..fixed_len], self.tag);
+            @memcpy(out[fixed_len..][0..self.secret.len], self.secret);
+            return out[0 .. fixed_len + self.secret.len];
+        }
+
+        pub fn decode(data: []const u8) ?KemOpen {
+            if (data.len <= fixed_len or data.len - fixed_len > max_kem_secret) return null;
+            if (data[0] > 1 or data[2] != 0 or data[3] != 0) return null;
+            return .{
+                .sealed = data[0] == 1,
+                .reports = data[1],
+                .label = data[4..36],
+                .ciphertext = data[36..1604],
+                .tag = data[1604..fixed_len],
+                .secret = data[fixed_len..],
+            };
+        }
+    };
+
     /// The data of a hello reply.
     pub const Hello = struct {
         first_version: u8,
@@ -742,6 +802,13 @@ pub const Host = struct {
     /// before the next send.
     pub fn send(self: *Host, message: []const u8) SendError!void {
         if (!Channel.validLength(message.len)) return error.BadLength;
+        try self.ready();
+        self.channel.store(message);
+        try self.submit();
+    }
+
+    // Waits until the host can write a message.
+    fn ready(self: *Host) SendError!void {
         var status = self.channel.get(reg.status);
         var polls: u32 = clear_polls;
         while (status & status_clearing != 0 and polls > 0) : (polls -= 1)
@@ -750,13 +817,15 @@ pub const Host = struct {
         if (status & status_restarted != 0) return self.report(SendError, status_restarted, error.Restarted);
         if (status & status_clearing != 0) return error.Clearing;
         if (status & status_asp_owns != 0) return error.Busy;
+    }
 
-        self.channel.store(message);
+    // Gives the written message to the ASP.
+    fn submit(self: *Host) SendError!void {
         self.channel.set(reg.control, host_send);
         // A send that the hardware takes clears these.
         self.reported &= status_restarted;
 
-        status = self.channel.get(reg.status);
+        const status = self.channel.get(reg.status);
         if (status & status_closed != 0) return error.Closed;
         if (status & status_restarted != 0) return self.report(SendError, status_restarted, error.Restarted);
         if (status & status_bad_write != 0) return self.report(SendError, status_bad_write, error.BadWrite);
@@ -1103,6 +1172,55 @@ pub const Host = struct {
         };
     }
 
+    /// Asks the ASP firmware to check the signed manifest of the FSBL. The
+    /// words go from `manifest`, which can be flash, to the mailbox.
+    pub fn checkLoader(self: *Host, manifest: *const volatile [protocol.manifest_len / 4]u32, limit: Limit) ?Failure {
+        self.ready() catch |err| return sendFailure(err);
+        var header: [protocol.header_len]u8 = undefined;
+        (protocol.Header{ .command = .check_loader }).encode(&header);
+        self.channel.set(buffer_offset, std.mem.readInt(u32, header[0..4], .little));
+        self.channel.set(buffer_offset + 4, std.mem.readInt(u32, header[4..8], .little));
+        for (0..manifest.len) |i|
+            self.channel.set(buffer_offset + header.len + i * 4, std.mem.littleToNative(u32, manifest[i]));
+        self.channel.set(reg.length, header.len + protocol.manifest_len);
+        self.submit() catch |err| return sendFailure(err);
+        return switch (self.receive(&header, .check_loader, limit)) {
+            .failed => |failure| failure,
+            .data => null,
+        };
+    }
+
+    /// Copies the public key for one `kemOpen` to `out`.
+    pub fn kemKey(self: *Host, buf: *[buffer_len]u8, out: *[protocol.KemKey.len]u8, limit: Limit) ?Failure {
+        const data = switch (self.exchange(buf, .kem_key, 0, limit)) {
+            .failed => |failure| return failure,
+            .data => |data| data,
+        };
+        const key = protocol.KemKey.decode(data) orelse return .bad_reply;
+        @memcpy(out, key.public_key);
+        return null;
+    }
+
+    /// Opens a secret that the sender encrypted to the key from `kemKey`, and
+    /// copies the secret or its blob to `out`. The enclave removes the key at
+    /// the first request, so this does not send it again. It clears `buf` and
+    /// the mailbox buffer.
+    pub fn kemOpen(
+        self: *Host,
+        buf: *[buffer_len]u8,
+        request: protocol.KemOpen,
+        out: []u8,
+        limit: Limit,
+    ) SealResult {
+        defer std.crypto.secureZero(u8, buf);
+        if (request.secret.len == 0 or request.secret.len > protocol.max_kem_secret)
+            return .{ .failed = .{ .send = error.BadLength } };
+        const reply_len = request.secret.len + if (request.sealed) @as(usize, protocol.blob_overhead) else 0;
+        const len = request.encode(buf[protocol.header_len..]).len;
+        defer self.wipe();
+        return self.transform(buf, .kem_open, len, reply_len, out, limit);
+    }
+
     /// Only the boot ROM lists `load_start` in its hello reply.
     pub fn peer(self: *Host, buf: *[buffer_len]u8, limit: Limit) Peer {
         const data = switch (self.exchange(buf, .hello, 0, limit)) {
@@ -1123,11 +1241,20 @@ pub const Host = struct {
     // gives the data of the reply.
     fn exchange(self: *Host, buf: *[buffer_len]u8, command: protocol.Command, len: usize, limit: Limit) Exchange {
         (protocol.Header{ .command = command }).encode(buf);
-        self.send(buf[0 .. protocol.header_len + len]) catch |err| return .{ .failed = switch (err) {
+        self.send(buf[0 .. protocol.header_len + len]) catch |err| return .{ .failed = sendFailure(err) };
+        return self.receive(buf, command, limit);
+    }
+
+    fn sendFailure(err: SendError) Failure {
+        return switch (err) {
             error.Restarted => .restarted,
             error.Closed => .closed,
             else => .{ .send = err },
-        } };
+        };
+    }
+
+    // Waits for the reply to `command` and copies it to `out`.
+    fn receive(self: *Host, out: []u8, command: protocol.Command, limit: Limit) Exchange {
         switch (self.wait(limit)) {
             .reply => {},
             .pending => return .{ .failed = .timeout },
@@ -1135,7 +1262,7 @@ pub const Host = struct {
             .closed => return .{ .failed = .closed },
             .bad_length => return .{ .failed = .{ .send = error.BadLength } },
         }
-        const reply = self.read(buf) catch |err| return .{ .failed = switch (err) {
+        const reply = self.read(out) catch |err| return .{ .failed = switch (err) {
             error.Lost => .restarted,
             else => .bad_reply,
         } };
@@ -1462,6 +1589,7 @@ const Rom = struct {
     checked: ?u32 = null,
     closed: ?protocol.Close = null,
     short_reply: bool = false,
+    long_reply: bool = false,
     exchanges: u32 = 0,
     answers: u32 = 0,
     first_step: ?protocol.CounterStep.What = null,
@@ -1583,6 +1711,26 @@ const Rom = struct {
                 len += protocol.table_blob_len;
             },
             .load_table => self.table_len = data.len,
+            .check_loader => if (data.len != protocol.manifest_len) {
+                status = .bad_length;
+            } else {
+                @memcpy(self.received[0..data.len], data);
+                self.received_len = data.len;
+                if (self.long_reply) len += 4;
+            },
+            .kem_key => {
+                @memset(reply[protocol.header_len..][0..1568], 0x6b);
+                len += 1568;
+            },
+            .kem_open => if (protocol.KemOpen.decode(data)) |asked| {
+                const extra: usize = if (asked.sealed) protocol.blob_overhead else 0;
+                const result = reply[protocol.header_len..][0 .. extra + asked.secret.len];
+                @memset(result[0..extra], 0x77);
+                for (result[extra..], asked.secret) |*to, from| to.* = ~from;
+                len += result.len;
+            } else {
+                status = .bad_length;
+            },
             .raise_floor => len += (protocol.Floors{ .enclave = 7, .main = 9 }).encode(reply[protocol.header_len..]).len,
             .jtag_challenge => len += (protocol.JtagChallenge{ .bytes = @splat(0x44) }).encode(reply[protocol.header_len..]).len,
             .jtag_unlock => if (protocol.JtagUnlock.decode(data) != null) {
@@ -2295,4 +2443,129 @@ test "asp_mailbox saves and loads the slot table" {
     try std.testing.expectEqual(Failure.bad_reply, host.saveTable(&buf, &blob, .{ .polls = 4 }).?);
     rom = .{ .fail_at = 0, .status = .bad_signature };
     try std.testing.expectEqual(Failure{ .status = .bad_signature }, host.loadTable(&buf, &blob, .{ .polls = 4 }).?);
+}
+
+test "asp_mailbox protocol keeps the layout of the KEM commands" {
+    var out: [1620 + 2049]u8 = @splat(0);
+    const public_key: [1568]u8 = @splat(0x11);
+    const key = protocol.KemKey{ .public_key = &public_key };
+    try std.testing.expectEqualSlices(u8, &public_key, key.encode(&out));
+    try std.testing.expectEqualDeep(key, protocol.KemKey.decode(out[0..1568]).?);
+    try std.testing.expectEqual(@as(?protocol.KemKey, null), protocol.KemKey.decode(out[0..1567]));
+    try std.testing.expectEqual(@as(?protocol.KemKey, null), protocol.KemKey.decode(out[0..1569]));
+
+    const label: [32]u8 = @splat(0x22);
+    const ciphertext: [1568]u8 = @splat(0x33);
+    const tag: [16]u8 = @splat(0x44);
+    const open = protocol.KemOpen{ .sealed = true, .reports = 3, .label = &label, .ciphertext = &ciphertext, .tag = &tag, .secret = "pw" };
+    const bytes = open.encode(&out);
+    try std.testing.expectEqual(@as(usize, 1622), bytes.len);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 3, 0, 0, 0x22 }, bytes[0..5]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x22, 0x33 }, bytes[35..37]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x33, 0x44 }, bytes[1603..1605]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x44, 'p', 'w' }, bytes[1619..]);
+    try std.testing.expectEqualDeep(open, protocol.KemOpen.decode(bytes).?);
+    try std.testing.expectEqual(@as(?protocol.KemOpen, null), protocol.KemOpen.decode(out[0..1620]));
+    try std.testing.expect(protocol.KemOpen.decode(out[0 .. 1620 + 2048]) != null);
+    try std.testing.expectEqual(@as(?protocol.KemOpen, null), protocol.KemOpen.decode(out[0 .. 1620 + 2049]));
+    for ([_]struct { usize, u8 }{ .{ 0, 2 }, .{ 2, 1 }, .{ 3, 1 } }) |bad| {
+        var copy = out;
+        copy[bad[0]] = bad[1];
+        try std.testing.expectEqual(@as(?protocol.KemOpen, null), protocol.KemOpen.decode(copy[0..1622]));
+    }
+
+    try std.testing.expectEqual(@as(u16, 21), @backingInt(protocol.Command.check_loader));
+    try std.testing.expectEqual(@as(u16, 22), @backingInt(protocol.Command.kem_key));
+    try std.testing.expectEqual(@as(u16, 23), @backingInt(protocol.Command.kem_open));
+}
+
+fn testManifest() [protocol.manifest_len / 4]u32 {
+    var words: [protocol.manifest_len / 4]u32 = undefined;
+    for (std.mem.sliceAsBytes(&words), 0..) |*b, i| b.* = @truncate(i *% 5);
+    return words;
+}
+
+test "asp_mailbox sends the loader manifest from a source of words" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    const manifest = testManifest();
+
+    try std.testing.expectEqual(@as(?Failure, null), host.checkLoader(&manifest, .{ .polls = 4 }));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&manifest), rom.received[0..rom.received_len]);
+    try std.testing.expect(!fake.bad_write);
+
+    rom = .{ .fail_at = 0, .status = .bad_hash };
+    try std.testing.expectEqual(Failure{ .status = .bad_hash }, host.checkLoader(&manifest, .{ .polls = 4 }).?);
+    // A reply with data is not an answer to this command.
+    rom = .{ .long_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.checkLoader(&manifest, .{ .polls = 4 }).?);
+    host.acknowledge();
+
+    fake.server = null;
+    try std.testing.expectEqual(Failure.timeout, host.checkLoader(&manifest, .{ .polls = 4 }).?);
+    try std.testing.expectEqual(Failure{ .send = error.Busy }, host.checkLoader(&manifest, .{ .polls = 4 }).?);
+}
+
+test "asp_mailbox gets the KEM key and opens a secret" {
+    var rom = Rom{};
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = undefined;
+
+    var public_key: [1568]u8 = undefined;
+    try std.testing.expectEqual(@as(?Failure, null), host.kemKey(&buf, &public_key, .{ .polls = 4 }));
+    try std.testing.expectEqualSlices(u8, &@as([1568]u8, @splat(0x6b)), &public_key);
+
+    var secret: [2048]u8 = undefined;
+    for (&secret, 0..) |*b, i| b.* = @truncate(i *% 7);
+    var request = protocol.KemOpen{ .sealed = false, .reports = 0, .label = &@splat(1), .ciphertext = &@splat(2), .tag = &@splat(3), .secret = undefined };
+    var out: [2048 + protocol.blob_overhead]u8 = undefined;
+    for ([_]usize{ 1, 2048 }) |len| {
+        request.secret = secret[0..len];
+        for ([_]bool{ false, true }) |sealed| {
+            request.sealed = sealed;
+            const got = host.kemOpen(&buf, request, &out, .{ .polls = 4 }).ok;
+            const extra: usize = if (sealed) protocol.blob_overhead else 0;
+            try std.testing.expectEqual(len + extra, got.len);
+            for (got[extra..], secret[0..len]) |a, b| try std.testing.expectEqual(~b, a);
+            try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+            try std.testing.expect(std.mem.allEqual(u8, &fake.buffer, 0));
+        }
+    }
+}
+
+test "asp_mailbox sends kem_open one time and clears after a failure" {
+    var rom = Rom{ .fail_at = 0, .status = .bad_image };
+    var fake = Fake{ .server = &rom };
+    var host = Host.bind(fake.host(), 0).?;
+    var buf: [buffer_len]u8 = @splat(0xaa);
+    const long: [2049]u8 = @splat(9);
+    var request = protocol.KemOpen{ .sealed = false, .reports = 0, .label = &@splat(1), .ciphertext = &@splat(2), .tag = &@splat(3), .secret = "pw" };
+    var out: [128]u8 = undefined;
+    const limit = Limit{ .polls = 4 };
+
+    try std.testing.expectEqual(Failure{ .status = .bad_image }, host.kemOpen(&buf, request, &out, limit).failed);
+    try std.testing.expectEqual(@as(u32, 1), rom.requests);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    rom = .{ .short_reply = true };
+    try std.testing.expectEqual(Failure.bad_reply, host.kemOpen(&buf, request, &out, limit).failed);
+    try std.testing.expectEqual(@as(u32, 1), rom.requests);
+    try std.testing.expect(std.mem.allEqual(u8, &fake.buffer, 0));
+
+    // Nothing is sent, so the ASP keeps its key.
+    rom = .{};
+    try std.testing.expectEqual(Failure.buffer_too_small, host.kemOpen(&buf, request, out[0..1], limit).failed);
+    request.sealed = true;
+    try std.testing.expectEqual(Failure.buffer_too_small, host.kemOpen(&buf, request, out[0..81], limit).failed);
+    for ([_][]const u8{ long[0..0], &long }) |bad| {
+        request.secret = bad;
+        try std.testing.expectEqual(Failure{ .send = error.BadLength }, host.kemOpen(&buf, request, &out, limit).failed);
+    }
+    try std.testing.expectEqual(@as(u32, 0), rom.requests);
+
+    fake.server = null;
+    request.secret = "pw";
+    try std.testing.expectEqual(Failure.timeout, host.kemOpen(&buf, request, &out, limit).failed);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
 }
