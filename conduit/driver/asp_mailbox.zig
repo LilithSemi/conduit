@@ -336,9 +336,9 @@ pub const protocol = struct {
         }
     };
 
-    pub const evidence_len = 352;
+    pub const evidence_len = 448;
     /// The part of the signature that fits in an `attest` reply.
-    pub const signature_start_len = 3736;
+    pub const signature_start_len = 3640;
     pub const signature_len = 4627;
 
     /// The data of an `attest` reply: the evidence, which is opaque to the
@@ -2057,7 +2057,7 @@ test "asp_mailbox protocol keeps the layout of the attestation commands" {
     const key: [2592]u8 = @splat(0x11);
     const evidence: [protocol.evidence_len]u8 = @splat(0x22);
     const start: [protocol.signature_start_len]u8 = @splat(0x33);
-    const end: [891]u8 = @splat(0x44);
+    const end: [987]u8 = @splat(0x44);
 
     const attest_key = protocol.AttestKey{ .security_version = 0x01020304, .public_key = &key };
     const key_bytes = attest_key.encode(&out);
@@ -2076,16 +2076,16 @@ test "asp_mailbox protocol keeps the layout of the attestation commands" {
     const attested = protocol.Attested{ .evidence = &evidence, .signature_start = &start };
     const first = attested.encode(&out);
     try std.testing.expectEqual(@as(usize, buffer_len - protocol.header_len), first.len);
-    try std.testing.expectEqualSlices(u8, &.{ 0x22, 0x33 }, first[351..353]);
+    try std.testing.expectEqualSlices(u8, &.{ 0x22, 0x33 }, first[447..449]);
     try std.testing.expectEqualDeep(attested, protocol.Attested.decode(first).?);
     try std.testing.expectEqual(@as(?protocol.Attested, null), protocol.Attested.decode(out[0..4087]));
     try std.testing.expectEqual(@as(?protocol.Attested, null), protocol.Attested.decode(out[0..4089]));
 
     const rest = protocol.AttestRest{ .signature_end = &end };
     try std.testing.expectEqualSlices(u8, &end, rest.encode(&out));
-    try std.testing.expectEqualDeep(rest, protocol.AttestRest.decode(out[0..891]).?);
-    try std.testing.expectEqual(@as(?protocol.AttestRest, null), protocol.AttestRest.decode(out[0..890]));
-    try std.testing.expectEqual(@as(?protocol.AttestRest, null), protocol.AttestRest.decode(out[0..892]));
+    try std.testing.expectEqualDeep(rest, protocol.AttestRest.decode(out[0..987]).?);
+    try std.testing.expectEqual(@as(?protocol.AttestRest, null), protocol.AttestRest.decode(out[0..986]));
+    try std.testing.expectEqual(@as(?protocol.AttestRest, null), protocol.AttestRest.decode(out[0..988]));
 
     try std.testing.expectEqual(@as(u16, 11), @backingInt(protocol.Command.attest_key));
     try std.testing.expectEqual(@as(u16, 12), @backingInt(protocol.Command.attest));
@@ -2274,9 +2274,9 @@ test "asp_mailbox protocol keeps the layout of the report commands" {
 
     try std.testing.expectEqual(@as(u16, 16), @backingInt(protocol.Command.extend));
     try std.testing.expectEqual(@as(u16, 17), @backingInt(protocol.Command.lock_reports));
-    try std.testing.expectEqual(@as(usize, 352), protocol.evidence_len);
-    try std.testing.expectEqual(@as(usize, 3736), protocol.signature_start_len);
-    try std.testing.expectEqual(@as(usize, 891), protocol.AttestRest.len);
+    try std.testing.expectEqual(@as(usize, 448), protocol.evidence_len);
+    try std.testing.expectEqual(@as(usize, 3640), protocol.signature_start_len);
+    try std.testing.expectEqual(@as(usize, 987), protocol.AttestRest.len);
     try std.testing.expectEqual(@as(usize, 4627), protocol.signature_len);
 }
 
