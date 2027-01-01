@@ -110,6 +110,10 @@ pub const HarborSdio = struct {
     rca: u32 = 0,
     high_capacity: bool = false,
     num_blocks: u64 = 0,
+    /// The CSD words from bring-up, in the order of the R2 response.
+    csd: [4]u32 = @splat(0),
+    // The step of a raw read. It runs on each busy poll while it is set.
+    busy: ?Busy = null,
     present: bool = false,
     /// The number of status reads a written block has to become ready. A
     /// card that needs more fails the write.
@@ -273,9 +277,16 @@ pub const HarborSdio = struct {
     const STATE_GAP_US: u64 = 1000;
     const STATE_GAP_POLLS: usize = 1000;
 
+    /// CPU work that runs while a raw read waits for the controller.
+    pub const Busy = struct {
+        ctx: ?*anyopaque,
+        step: *const fn (ctx: ?*anyopaque) void,
+    };
+
     fn waitCmd(self: *HarborSdio) bool {
         var t: usize = BUSY_POLL_MAX;
         while (self.mmio.read(u32, STATUS) & ST_BUSY != 0) {
+            if (self.busy) |b| b.step(b.ctx);
             t -= 1;
             if (t == 0) return false;
         }
@@ -554,6 +565,7 @@ pub const HarborSdio = struct {
     /// is CSD[127:126], the top 2 bits of resp[3].
     fn readCapacity(self: *HarborSdio) u64 {
         const csd = self.cmd(SEND_CSD, self.rca << 16, R_LONG) orelse return 0;
+        self.csd = csd;
         // CCC is CSD[95:84], and class 10 (CMD6) is CSD[94].
         self.switch_class = csd[2] & (1 << 30) != 0;
         const csd_structure = (csd[3] >> 30) & 0x3;
@@ -847,6 +859,30 @@ pub const HarborSdio = struct {
         return true;
     }
 
+    /// Reads `count` blocks at `lba` with ADMA straight into `buf`, for a test
+    /// of DMA coherence. It does not flush the cache, so the CPU can see old
+    /// data in `buf`. Use `block` for a normal read. `busy` runs before each
+    /// chunk and on each busy poll, so a slow step also makes the time limit of
+    /// a stuck controller longer. `buf` must be 4-byte aligned and below 4 GiB.
+    pub fn readRaw(self: *HarborSdio, lba: u64, count: u32, buf: [*]u8, busy: ?Busy) bool {
+        self.read_fault = null;
+        if (!self.present or count == 0 or @intFromPtr(buf) & 3 != 0) return false;
+        if (phys32(buf + @as(usize, count) * BLOCK_LEN - 1) == null) return false;
+        const start = phys32(buf) orelse return false;
+        self.busy = busy;
+        defer self.busy = null;
+        var done: u32 = 0;
+        while (done < count) {
+            const n = @min(count - done, CHUNK_BLOCKS);
+            const dst = start + done * BLOCK_LEN;
+            if (busy) |b| b.step(b.ctx);
+            if (!self.readChunkDma(dst, self.cardAddr(lba + done), @intCast(n))) return false;
+            readBarrier(@ptrFromInt(dst + @as(u32, n) * BLOCK_LEN - 4));
+            done += n;
+        }
+        return true;
+    }
+
     fn writeBlocksImpl(ctx: ?*anyopaque, lba: u64, count: u32, buf: [*]const u8) bool {
         const self: *HarborSdio = @ptrCast(@alignCast(ctx));
         self.fault = .{};
@@ -983,6 +1019,8 @@ const FakeHost = struct {
     r1b_busy_reads: usize = 0,
     /// Each data write keeps the host busy for this many STATUS reads.
     write_busy_reads: usize = 0,
+    /// Each data read keeps the host busy for this many STATUS reads.
+    read_busy_reads: usize = 0,
     /// An R1b command keeps the host busy until CTRL[9] resets it.
     hang_r1b: bool = false,
     hung: bool = false,
@@ -1024,6 +1062,7 @@ const FakeHost = struct {
                 @memcpy(buf[0..n], self.media[0..n]);
             }
             self.reads += 1;
+            self.busy_reads = self.read_busy_reads;
         } else {
             if (self.program_left > 0) self.writes_while_programming += 1;
             self.program_left = self.program_polls;
@@ -1900,4 +1939,82 @@ test "harbor_sdio waits out a long busy in a write" {
     dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
     host.write_busy_reads = LONG_BUSY_READS;
     try std.testing.expect(dev.block().writeBlocks(3, 1, data[0..512]));
+}
+
+const BusyCount = struct {
+    host: *FakeHost,
+    steps: usize = 0,
+    // Steps that ran after the data command went out.
+    in_transfer: usize = 0,
+
+    fn step(ctx: ?*anyopaque) void {
+        const self: *BusyCount = @ptrCast(@alignCast(ctx));
+        self.steps += 1;
+        if (self.host.reads > 0) self.in_transfer += 1;
+    }
+
+    fn busy(self: *BusyCount) HarborSdio.Busy {
+        return .{ .ctx = self, .step = step };
+    }
+};
+
+test "harbor_sdio keeps the CSD words" {
+    var host = FakeHost{};
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    try std.testing.expectEqual(host.csd, dev.csd);
+}
+
+test "harbor_sdio readRaw runs the busy step while the DMA fills the buffer" {
+    var host = FakeHost{};
+    for (&host.media, 0..) |*b, i| b.* = @truncate(i * 3);
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const buf = lowBuffer() orelse return error.SkipZigTest;
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    host.read_busy_reads = 4;
+    var count = BusyCount{ .host = &host };
+
+    try std.testing.expect(dev.readRaw(0, 1, buf.ptr, count.busy()));
+    try std.testing.expectEqualSlices(u8, host.media[0..], buf[0..512]);
+    try std.testing.expectEqual(@intFromPtr(buf.ptr), host.adma);
+    try std.testing.expectEqual(@as(usize, 4), count.in_transfer);
+
+    // The step belongs to the raw read only.
+    const steps = count.steps;
+    host.busy_reads = 3;
+    try std.testing.expect(dev.block().readBlocks(0, 1, buf[0..512]));
+    try std.testing.expectEqual(steps, count.steps);
+}
+
+test "harbor_sdio readRaw reads a long run in chunks" {
+    var host = FakeHost{};
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const buf = lowBuffer() orelse return error.SkipZigTest;
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    var count = BusyCount{ .host = &host };
+
+    try std.testing.expect(dev.readRaw(0, 20, buf.ptr, count.busy()));
+    try std.testing.expectEqual(@as(usize, 2), host.reads);
+    try std.testing.expectEqual(@intFromPtr(buf.ptr) + 16 * 512, host.adma);
+    // One step before each chunk, also with an idle controller.
+    try std.testing.expectEqual(@as(usize, 2), count.steps);
+}
+
+test "harbor_sdio readRaw fails without a copy to a bounce buffer" {
+    var host = FakeHost{};
+    const dev = lowInstance() orelse return error.SkipZigTest;
+    const buf = lowBuffer() orelse return error.SkipZigTest;
+    dev.* = bind(host.mmio(), .{ .freq = 50_000_000 });
+    var high: [512]u8 align(4) = undefined;
+
+    try std.testing.expect(!dev.readRaw(0, 1, buf.ptr + 1, null));
+    try std.testing.expect(!dev.readRaw(0, 1, &high, null));
+    try std.testing.expect(!dev.readRaw(0, 0, buf.ptr, null));
+    try std.testing.expectEqual(@as(usize, 0), host.reads);
+
+    host.adma_fault = true;
+    var count = BusyCount{ .host = &host };
+    try std.testing.expect(!dev.readRaw(0, 1, buf.ptr, count.busy()));
+    try std.testing.expect(dev.read_fault != null);
+    try std.testing.expect(dev.busy == null);
 }
